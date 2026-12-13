@@ -38,6 +38,7 @@ namespace S3bthalk.Extensions
             services.AddScoped<IStudentService, StudentServices>();
             services.AddScoped<ICourseService, CourseService>();
             services.AddScoped<IAuditService, AuditService>();
+            services.AddScoped<ILessonService, LessonService>();
 
             return services;
         }

@@ -20,6 +20,9 @@ namespace S3bthalkServiceLayer.DTOs.Audit
 
         /// <summary>A request rejected by the login rate limiter (429).</summary>
         public const string RateLimited = "RateLimited";
+
+        /// <summary>A new student account was registered.</summary>
+        public const string StudentRegistered = "StudentRegistered";
     }
 
     /// <summary>Outcome names stored in <c>AuditLogs.Outcome</c>.</summary>

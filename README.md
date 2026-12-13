@@ -1,2 +1,279 @@
 # S3bthalk
-A simple learning platform , just iam testing somethings and my knowledge
+
+A learning-platform API for students, courses, lessons and learning content (videos, PDFs, images and text), built with **ASP.NET Core (.NET 10)** and **EF Core / SQL Server** in a clean 3-layer architecture — with JWT authentication, ownership-based authorization, enrollment validity enforcement, and a persistent security audit log.
+
+> Database-first project: the EF Core model is scaffolded from an existing SQL Server database (`S3bthalkDB`). There are no EF migrations — schema lives in the database and is changed with SQL scripts kept locally by the project owner.
+
+---
+
+## Table of contents
+
+- [Features](#features)
+- [Tech stack](#tech-stack)
+- [Project structure](#project-structure)
+- [Getting started](#getting-started)
+- [Authentication & authorization](#authentication--authorization)
+- [The enrollment validity rule](#the-enrollment-validity-rule)
+- [API reference](#api-reference)
+- [Audit logging](#audit-logging)
+- [Error model](#error-model)
+- [Development summary](#development-summary)
+- [Conventions](#conventions)
+- [Known limitations & roadmap](#known-limitations--roadmap)
+
+---
+
+## Features
+
+- **Authentication** — BCrypt password hashing, JWT access tokens, persisted refresh tokens, per-IP rate limiting on login/register.
+- **Student accounts** — self-registration, staff roster per course, staff find-student summary with enrollments, owner/staff profile reads, transactional account deletion.
+- **Courses** — a student's active enrolled courses, a single-course enrollment access check, staff partial updates (PATCH), and soft deletion (deactivation).
+- **Lessons & learning content** — slim course-contents preview, gated content URLs (valid enrollment + prerequisite exam), lesson view recording with `MaxViews` enforcement, staff lesson create/update/delete.
+- **Security audit trail** — every login attempt, authorization denial, anonymous hit on a protected endpoint and rate-limited request is persisted in `AuditLogs` and reviewable via a staff-only endpoint.
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| API | ASP.NET Core Web API (.NET 10), Swagger/OpenAPI (Development only) |
+| Auth | JWT Bearer (`Microsoft.AspNetCore.Authentication.JwtBearer`), BCrypt.Net-Next |
+| Data | EF Core 10 + SQL Server (`Microsoft.EntityFrameworkCore.SqlServer`) |
+| Language | C# (nullable reference types, primary constructors, XML documentation) |
+
+## Project structure
+
+```
+S3bthalk/
+├── S3bthalk/                     # API (Web SDK)
+│   ├── Controllers/              # Auth, Students, Courses, Lessons, AuditLogs
+│   ├── Middleware/               # AuditMiddleware (401/403/429 capture)
+│   ├── Policies/                 # StudentOwnership authorization policy
+│   ├── Extensions/               # DI registrations (AddS3bthalkServices)
+│   └── Helpers/                  # ServiceResult → HTTP mapping, JSON options
+├── S3bthalkServiceLayer/         # Business logic
+│   ├── Services/                 # AuthService, StudentServices, CourseService, LessonService, AuditService, TokenService
+│   ├── DTOs/                     # Auth, Students, Courses, Lessons, Audit
+│   └── Helpers/                  # DbErrorHelper, FailureLogger, EnrollmentValidity, StringExtensions
+└── S3bthalDataAccessLayer/       # EF Core entities + DbContext (database-first)
+    └── Models/
+```
+
+Dependencies flow one way: **API → ServiceLayer → DataAccessLayer**.
+
+## Getting started
+
+### Prerequisites
+
+- .NET 10 SDK
+- SQL Server with a provisioned `S3bthalkDB` database matching the EF model (this repo is database-first; the database itself is not shipped in the repository)
+
+### Configuration
+
+In `S3bthalk/appsettings.json`:
+
+```json
+{
+  "ConnectionStrings": {
+    "S3bthalkDB": "server=.;database=S3bthalkDB;Integrated Security=True"
+  },
+  "Jwt": {
+    "SecretKey": "<at least 32 bytes — HS256 requirement>",
+    "Issuer": "S3bthalk",
+    "Audience": "S3bthalkClients",
+    "ExpiryMinutes": 480
+  }
+}
+```
+
+If your database predates the audit feature, create the audit table once:
+
+```sql
+CREATE TABLE dbo.AuditLogs (
+    id int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    CreatedAt datetime NOT NULL CONSTRAINT DF_AuditLogs_CreatedAt DEFAULT (GETDATE()),
+    EventType nvarchar(50) NOT NULL,
+    Outcome nvarchar(20) NOT NULL,
+    StatusCode int NOT NULL,
+    Reason nvarchar(200) NULL,
+    ActorPersonId int NULL, ActorEmail nvarchar(50) NULL, TargetEmail nvarchar(50) NULL,
+    TargetType nvarchar(100) NULL, TargetId int NULL,
+    SourceIp nvarchar(45) NULL, UserAgent nvarchar(500) NULL,
+    HttpMethod nvarchar(10) NOT NULL, RequestPath nvarchar(500) NOT NULL,
+    Details nvarchar(1000) NULL
+);
+CREATE NONCLUSTERED INDEX IX_AuditLogs_CreatedAt ON dbo.AuditLogs (CreatedAt DESC);
+CREATE NONCLUSTERED INDEX IX_AuditLogs_EventType_CreatedAt ON dbo.AuditLogs (EventType, CreatedAt DESC);
+CREATE NONCLUSTERED INDEX IX_AuditLogs_Actor_CreatedAt ON dbo.AuditLogs (ActorPersonId, CreatedAt DESC);
+CREATE NONCLUSTERED INDEX IX_AuditLogs_TargetEmail_CreatedAt ON dbo.AuditLogs (TargetEmail, CreatedAt DESC);
+CREATE NONCLUSTERED INDEX IX_AuditLogs_SourceIp_CreatedAt ON dbo.AuditLogs (SourceIp, CreatedAt DESC);
+```
+
+### Run
+
+```bash
+dotnet restore S3bthalk/S3bthalk.slnx
+dotnet build S3bthalk/S3bthalk.slnx
+dotnet run --project S3bthalk/S3bthalk.csproj --launch-profile http   # http://localhost:5221
+```
+
+Swagger UI is available in Development at `/swagger`. Launch the app **from the `S3bthalk/` project folder** so `appsettings.json` is found.
+
+---
+
+## Authentication & authorization
+
+- `POST /api/Auth/login` returns a signed JWT plus a persisted opaque refresh token (7-day lifetime in `RefreshTokens`), the expiry, and the resolved `studentId` / `staffId`.
+- JWT claims: `sub`/`PersonId`, `email`, `jti`, and — when applicable — `StudentId`, `StaffId`, `StaffType`, and a `Student`/`Staff` role.
+- A **fallback authorization policy** requires an authenticated user on every endpoint unless marked `[AllowAnonymous]` (only `login` and `register`).
+- **`StudentOwnership` policy**: staff may act on any student; a student only when the route `studentId` matches their claim. Fails closed. Services re-check ownership/staff independently (defense in depth).
+- **Rate limiting**: login and register are limited to 10 requests/minute per source IP (fixed window) → `429`.
+- Inactive staff accounts are rejected at login. Login failure responses are generic (`Invalid email or password`) so they never reveal whether an email exists, while the audit log records the detailed reason.
+
+## The enrollment validity rule
+
+One rule is shared by every access decision (`EnrollmentValidity` helper):
+
+> **Computed expiry = `EnrolledAt + Courses.ValidityDays`.** If `ValidityDays` is null, the stored `Enrollments.ExpiresAt` is used; if that is null too, the enrollment **never expires**.
+
+An enrollment grants access when the student is `active`, the course is published, the enrollment flag `IsActive` is set, and the computed expiry has not passed. When an access check finds an **expired** enrollment, it lazily deactivates it (`Enrollments.IsActive = false`, idempotent conditional update) — reversibly-denied states (banned student, unpublished course) never flip the flag. All timestamps are the database's naive local `datetime` values, so comparisons use `DateTime.Now`.
+
+---
+
+## API reference
+
+**Base:** `/api` · **Auth header:** `Authorization: Bearer <token>` (except login/register) · **Errors:** plain-text message with the mapped status (see [Error model](#error-model)).
+
+### Auth
+
+| Method & route | Access | Description |
+|---|---|---|
+| `POST /api/Auth/login` | Public, rate-limited | `{ email, password }` → access token, refresh token, `expiresAt`, `studentId`, `staffId`. Generic `401` on any credential failure. |
+| `POST /api/Auth/register` | Public, rate-limited | Registers a student (person + profile, status `pending_otp`, wallet 0) and returns the created student's information. Phones are Egyptian (`+20…`/`01…`, normalized to `+20…`), national number is 14 digits, email/phone/national number unique (→ `409`). Student code is derived from the new person id (e.g. `STU-26-000049`). No tokens are issued — log in afterwards. |
+
+```jsonc
+// POST /api/Auth/register
+{
+  "firstName": "Mona", "lastName": "Ali",
+  "email": "mona@example.com", "password": "TestPass123!",
+  "phoneNumber": "01001234567", "nationalNumber": "30101010000123",
+  "governateId": 1, "parentPhoneNumber": "01007654321",
+  "grade": 4, "academicTrack": 1
+}
+// → 200 StudentDataDTO { studentId, studentCode: "STU-26-000049", status: "pending_otp",
+//                        studentType: "Online", walletBalance: 0, fullName, email, gradeName, … }
+```
+
+### Students
+
+| Method & route | Access | Description |
+|---|---|---|
+| `GET /api/Students/all/{courseId}?page&pageSize` | Staff | Active students of a course (student `active` + enrollment active + within validity), paged (default 1/50, max 200). `404` unknown course. |
+| `GET /api/Students/find/{studentId}` | Staff | Summary of an **active** student with all enrollments and each enrollment's computed validity. `404` unknown, `409` not active. |
+| `GET /api/Students/find?studentCode=` | Staff | Same summary, looked up by unique student code. |
+| `GET /api/Students/{studentId}` | Owner or staff | The student's own profile data only (no enrollments, no national number). |
+| `DELETE /api/Students/{studentId}` | Owner or staff | Deletes the student with attempts/answers, lesson views and enrollments in one transaction; the person row goes too when nothing else references it. |
+
+### Courses
+
+| Method & route | Access | Description |
+|---|---|---|
+| `GET /api/Courses/student/{studentId}` | Owner or staff | Published courses the student is actively enrolled in and within validity, with computed expiry and remaining days. Non-active student → `409`. |
+| `GET /api/Courses/student/{studentId}/access/{courseId}` | Owner or staff | Single-enrollment access check. Always `200` with `hasAccess` + `reason` (`Active`, `StudentNotActive`, `CourseInactive`, `NotEnrolled`, `EnrollmentInactive`, `Expired`) and expiry/remaining-days when enrolled. Unknown student/course → `404`. |
+| `PATCH /api/Courses/{courseId}` | Staff | Partial update (omitted/blank = unchanged; `validityDays: 0` clears the window to "never expires"). Unknown grade/track → `400`, duplicate (grade, name) → `409`. Returns the updated summary. |
+| `DELETE /api/Courses/{courseId}` | Staff | Soft delete: sets `IsPublished = false`. Enrollments/lessons are preserved; the course leaves active lists and fails access checks. Idempotent. |
+
+```jsonc
+// GET /api/Courses/student/7/access/1
+{ "studentId": 7, "courseId": 1, "courseName": "Mathematics - Secondary I",
+  "hasAccess": true, "reason": "Active",
+  "enrolledAt": "2026-09-01T10:00:00", "expiresAt": "2027-09-01T10:00:00",
+  "validityDays": 365, "remainingDays": 300 }
+```
+
+### Lessons & learning content
+
+| Method & route | Access | Description |
+|---|---|---|
+| `GET /api/Lessons/course/{courseId}` | Authenticated (visibility by enrollment) | **Preview** of a course's contents: lesson name/order/free-preview flag and each content's title, type name and video duration. No URLs, descriptions or limits. Staff and validly-enrolled students see all lessons; other students only free previews of published courses. |
+| `GET /api/Lessons/{lessonId}/contents` | Gated (see below) | The actual contents with URLs, in order — what the learner watches/downloads. |
+| `POST /api/Lessons/{lessonId}/view` | Student with access | Records one view (increments `LessonViews`), enforcing the lesson's `MaxViews` → `409` when reached. Returns the counter and remaining views. |
+| `POST /api/Lessons/course/{courseId}` | Staff | Add a lesson; order auto-assigned after the last lesson when omitted, duplicate order → `409`, prerequisite exam must belong to the same course → `400`. Returns a summary built from the saved entity (no re-query). |
+| `PATCH /api/Lessons/{lessonId}` | Staff | Partial update (`requiredExamId: 0` / `maxViews: 0` clear those fields). |
+| `DELETE /api/Lessons/{lessonId}` | Staff | Remove a lesson with its contents and views. Refused (`409`) while the lesson still has exams. |
+
+**Content access gate** (contents + view): staff always; a student with a currently valid enrollment **whose prerequisite exam (when the lesson sets one) is passed** (graded attempt scoring at least the exam's passing score); otherwise only free-preview lessons. Expired enrollments encountered during a check are lazily deactivated.
+
+```jsonc
+// GET /api/Lessons/2/contents  (student with valid access)
+[ { "contentId": 3, "title": "Lesson 2 - Video", "contentTypeId": 1, "contentTypeName": "Video",
+    "contentUrl": "https://cdn.example/lessons/2/video.mp4", "orderIndex": 1, "videoDuration": 720, "maxViews": null },
+  { "contentId": 4, "title": "Lesson 2 - PDF Notes", "contentTypeId": 2, "contentTypeName": "PDF",
+    "contentUrl": "https://cdn.example/lessons/2/notes.pdf", "orderIndex": 2, "videoDuration": null, "maxViews": null } ]
+```
+
+### Audit log review
+
+| Method & route | Access | Description |
+|---|---|---|
+| `GET /api/AuditLogs?eventType&actorPersonId&targetEmail&sourceIp&from&to&page&pageSize` | Staff | Newest-first page of security events. Filters combine with AND. |
+
+## Audit logging
+
+Every security-relevant event is persisted in `AuditLogs`: `LoginSucceeded`, `LoginFailed` (reasons: `WrongPassword`, `UnknownEmail`, `InactiveStaff`), `StudentRegistered`, `AuthenticationFailed` (401s), `AuthorizationDenied` (403s, including the policy name), and `RateLimited` (429s) — with actor id/email snapshot, targeted email, addressed resource, source IP, user-agent, method, path and HTTP status. Passwords and tokens are never stored. Audit writes are best-effort: a failed insert is logged and swallowed so it can never break the audited request.
+
+Useful review queries:
+
+```sql
+-- Brute-force suspects: many failures from one IP in the last hour
+SELECT SourceIp, COUNT(*) AS Failures FROM dbo.AuditLogs
+WHERE EventType = N'LoginFailed' AND CreatedAt >= DATEADD(hour, -1, GETDATE())
+GROUP BY SourceIp HAVING COUNT(*) >= 5 ORDER BY Failures DESC;
+
+-- Repeated failures against one account
+SELECT TargetEmail, COUNT(*) AS Failures FROM dbo.AuditLogs
+WHERE EventType = N'LoginFailed' AND CreatedAt >= DATEADD(hour, -24, GETDATE())
+GROUP BY TargetEmail HAVING COUNT(*) >= 5 ORDER BY Failures DESC;
+```
+
+## Error model
+
+Services return `ServiceResult`/`ServiceResult<T>`; controllers map codes uniformly:
+
+| Code | Meaning |
+|---|---|
+| 400 | Validation failed (DTO annotations, unknown lookup ids, invalid paging) |
+| 401 | Missing/invalid credentials or token |
+| 403 | Authenticated but not allowed (non-staff, non-owner, no lesson access) |
+| 404 | Student / course / lesson not found |
+| 409 | Conflict (duplicate unique value, non-active student on find, view limit, lesson has exams) |
+| 429 | Rate limited (login/register bursts) |
+| 500 | Internal error (details logged server-side only; DB constraint violations are translated to 400/409) |
+
+## Development summary
+
+Built incrementally, in order:
+
+1. **Auth foundation** — JWT + BCrypt login with persisted refresh tokens and the `StudentOwnership` policy, restoring a compiling skeleton (services/policies were missing) and fixing an undersized JWT secret.
+2. **Student endpoints** — course roster, find-student summary, owner profile, transactional delete.
+3. **Course endpoints** — active enrolled courses, enrollment access check with lazy expiry deactivation, PATCH updates, soft delete.
+4. **Audit logging** — persistent trail for logins, denials and throttling, plus login/register rate limiting and a staff review endpoint.
+5. **Lesson endpoints** — slim course preview, staff lesson CRUD.
+6. **Registration & learning flow** — student self-registration, gated lesson contents, prerequisite-exam gating, and view counting with `MaxViews` enforcement.
+
+Every step was verified live against the database with temporary users before cleanup.
+
+## Conventions
+
+- Optimal EF queries: projections of only needed columns, `AsNoTracking` on reads, `AnyAsync` probes, pagination, batched `ExecuteDelete`, no client-side evaluation surprises.
+- DTO validation (DataAnnotations) mirrors database column lengths, formats and CHECK constraints; uniqueness/FK problems are also pre-validated and translated from `DbUpdateException` (2601/2627 → 409, 547 → 400).
+- Structured logging with `ILogger<T>`: business rejections at Information, write failures at Error, infrastructure failures (DB down/timeout/deadlock) at Critical via `FailureLogger`.
+- XML documentation on public APIs; primary-constructor DI with null guards; services registered in `Extensions/ServicesExtensions.cs` as they are implemented, one bit at a time.
+
+## Known limitations & roadmap
+
+- No content CRUD yet — lesson contents are seeded/managed in SQL; `Content.MaxViews` is returned as metadata but not enforced (there is no per-content view tracking table; lesson-level `MaxViews` is enforced).
+- No refresh-token exchange/logout endpoint yet (login issues and stores refresh tokens).
+- Not yet built: enrollment creation & prepaid codes, exams/questions/attempts endpoints, people/staff management, courses catalogue browsing for students.
+- CORS is present in configuration but not yet wired in the pipeline.
+- Secrets currently live in `appsettings.json` (and the scaffolded DbContext carries a hard-coded fallback connection string) — move to environment variables/user-secrets before any public deployment.
+- No automated test project yet; verification is done with live integration tests against the database.

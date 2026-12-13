@@ -5,6 +5,7 @@ using S3bthalkDataAccess.Models;
 using S3bthalkServiceLayer.Common;
 using S3bthalkServiceLayer.DTOs.Audit;
 using S3bthalkServiceLayer.DTOs.Auth;
+using S3bthalkServiceLayer.DTOs.Students;
 using S3bthalkServiceLayer.Helpers;
 
 namespace S3bthalkServiceLayer.Services
@@ -131,6 +132,192 @@ namespace S3bthalkServiceLayer.Services
                 FailureLogger.ReportFailure(_logger, operation, ex);
                 return ServiceResult<AuthResponseDTO>.Failure(500, "Internal server error");
             }
+        }
+
+        /// <summary>
+        /// Registers a new student account: validates uniqueness and lookup ids, hashes the password with
+        /// BCrypt, then inserts the person and student profile (<c>pending_otp</c>, Online, wallet 0) in one
+        /// transaction. The student code is derived from the new person id (<c>STU-yy-000123</c>), so it is
+        /// unique by construction. The returned DTO is assembled from the already-known inputs and lookup
+        /// names — no re-query after insert.
+        /// </summary>
+        /// <param name="dto">Registration fields (validated by model binding).</param>
+        /// <param name="sourceIpAddress">Client IP recorded in the audit log; may be null when unknown.</param>
+        /// <param name="userAgent">Client user-agent recorded in the audit log; may be null.</param>
+        /// <param name="cancellationToken">Token used to cancel the database round-trips.</param>
+        /// <returns>The created student's data, or 400/409/500 failures.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="dto"/> is <c>null</c>.</exception>
+        public async Task<ServiceResult<StudentDataDTO>> RegisterStudentAsync(
+            RegisterStudentRequestDTO dto, string? sourceIpAddress = null, string? userAgent = null, CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(dto);
+            const string operation = "RegisterStudent";
+
+            var email = dto.Email.Trim();
+            var phone = NormalizeEgyptianPhone(dto.PhoneNumber);
+            var parentPhone = NormalizeEgyptianPhone(dto.ParentPhoneNumber);
+            var nationalNumber = dto.NationalNumber.Trim();
+
+            try
+            {
+                if (dto.BirthDate.HasValue && dto.BirthDate.Value.Date > DateTime.Now.Date)
+                {
+                    FailureLogger.ReportRejection(_logger, operation, "birth date is in the future");
+                    return ServiceResult<StudentDataDTO>.Failure(400, "BirthDate cannot be in the future.");
+                }
+
+                // One probe for all three unique contact fields; the specific conflict is named for the registrant.
+                var conflict = await _context.People
+                    .AsNoTracking()
+                    .Where(p => p.Email == email || p.PhoneNumber == phone || p.NationalNumber == nationalNumber)
+                    .Select(p => new { p.Email, p.PhoneNumber, p.NationalNumber })
+                    .FirstOrDefaultAsync(cancellationToken);
+                if (conflict is not null)
+                {
+                    var message =
+                        string.Equals(conflict.Email, email, StringComparison.OrdinalIgnoreCase) ? "Email is already registered." :
+                        conflict.PhoneNumber == phone ? "Phone number is already registered." :
+                        "National number is already registered.";
+                    FailureLogger.ReportRejection(_logger, operation, "unique contact already registered");
+                    return ServiceResult<StudentDataDTO>.Failure(409, message);
+                }
+
+                var governateName = await _context.Governates.AsNoTracking()
+                    .Where(g => g.Id == dto.GovernateId).Select(g => g.GovernateName).FirstOrDefaultAsync(cancellationToken);
+                if (governateName is null)
+                {
+                    FailureLogger.ReportRejection(_logger, operation, "governate does not exist");
+                    return ServiceResult<StudentDataDTO>.Failure(400, "Governate does not exist.");
+                }
+                var gradeName = await _context.Grades.AsNoTracking()
+                    .Where(g => g.Id == dto.Grade).Select(g => g.GradeName).FirstOrDefaultAsync(cancellationToken);
+                if (gradeName is null)
+                {
+                    FailureLogger.ReportRejection(_logger, operation, "grade does not exist");
+                    return ServiceResult<StudentDataDTO>.Failure(400, "Grade does not exist.");
+                }
+                var trackName = await _context.AcademicTracks.AsNoTracking()
+                    .Where(t => t.Id == dto.AcademicTrack).Select(t => t.TrackName).FirstOrDefaultAsync(cancellationToken);
+                if (trackName is null)
+                {
+                    FailureLogger.ReportRejection(_logger, operation, "academic track does not exist");
+                    return ServiceResult<StudentDataDTO>.Failure(400, "AcademicTrack does not exist.");
+                }
+
+                var person = new Person
+                {
+                    FirstName = dto.FirstName.Trim(),
+                    SecondName = string.IsNullOrWhiteSpace(dto.SecondName) ? null : dto.SecondName.Trim(),
+                    ThirdName = string.IsNullOrWhiteSpace(dto.ThirdName) ? null : dto.ThirdName.Trim(),
+                    LastName = dto.LastName.Trim(),
+                    Address = string.IsNullOrWhiteSpace(dto.Address) ? null : dto.Address.Trim(),
+                    PhoneNumber = phone,
+                    Email = email,
+                    PasswordHash = BCrypt.Net.BCrypt.HashPassword(dto.Password),
+                    BirthDate = dto.BirthDate,
+                    NationalNumber = nationalNumber,
+                    GovernateId = dto.GovernateId
+                };
+
+                Student student;
+                await using (var transaction = await _context.Database.BeginTransactionAsync(cancellationToken))
+                {
+                    try
+                    {
+                        _context.People.Add(person);
+                        await _context.SaveChangesAsync(cancellationToken);
+
+                        student = new Student
+                        {
+                            PersonId = person.Id,
+                            ParentPhoneNumber = parentPhone,
+                            Grade = dto.Grade,
+                            AcademicTrack = dto.AcademicTrack,
+                            WalletBalance = 0m,
+                            Status = "pending_otp",
+                            StudentCode = $"STU-{DateTime.Now:yy}-{person.Id:D6}",
+                            CreatedAt = DateTime.Now,
+                            StudentType = "Online",
+                            Center = null
+                        };
+                        _context.Students.Add(student);
+                        await _context.SaveChangesAsync(cancellationToken);
+                        await transaction.CommitAsync(cancellationToken);
+                    }
+                    catch (DbUpdateException ex)
+                    {
+                        await transaction.RollbackAsync(cancellationToken);
+                        return DbErrorHelper.Translate<StudentDataDTO>(ex, _logger, operation);
+                    }
+                    catch (Exception)
+                    {
+                        await transaction.RollbackAsync(cancellationToken);
+                        throw;
+                    }
+                }
+
+                await _auditService.LogAsync(new AuditEventDTO
+                {
+                    EventType = AuditEventTypes.StudentRegistered,
+                    Outcome = AuditOutcomes.Success,
+                    StatusCode = 200,
+                    ActorPersonId = person.Id,
+                    ActorEmail = email,
+                    TargetEmail = email,
+                    TargetType = "Student",
+                    TargetId = student.Id,
+                    SourceIp = sourceIpAddress,
+                    UserAgent = userAgent,
+                    HttpMethod = "POST",
+                    RequestPath = "/api/Auth/register",
+                    Details = $"StudentId={student.Id};StudentCode={student.StudentCode}"
+                }, cancellationToken);
+
+                return ServiceResult<StudentDataDTO>.Success(new StudentDataDTO
+                {
+                    StudentId = student.Id,
+                    StudentCode = student.StudentCode,
+                    Status = student.Status,
+                    StudentType = student.StudentType,
+                    WalletBalance = student.WalletBalance,
+                    CreatedAt = student.CreatedAt,
+                    FirstName = person.FirstName,
+                    SecondName = person.SecondName,
+                    ThirdName = person.ThirdName,
+                    LastName = person.LastName,
+                    FullName = string.Join(" ", new[] { person.FirstName, person.SecondName, person.ThirdName, person.LastName }
+                        .Where(part => !string.IsNullOrWhiteSpace(part)).Select(part => part!.Trim())),
+                    Email = person.Email,
+                    PhoneNumber = person.PhoneNumber,
+                    Address = person.Address,
+                    BirthDate = person.BirthDate,
+                    ParentPhoneNumber = student.ParentPhoneNumber,
+                    GradeId = student.Grade,
+                    GradeName = gradeName,
+                    AcademicTrackId = student.AcademicTrack,
+                    AcademicTrackName = trackName,
+                    CenterId = null,
+                    CenterName = null,
+                    GovernateName = governateName
+                });
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                FailureLogger.ReportFailure(_logger, operation, ex);
+                return ServiceResult<StudentDataDTO>.Failure(500, "Internal server error");
+            }
+        }
+
+        // Normalizes an Egyptian phone to the +20xxxxxxxxxx form used by the seeded data
+        // (01xxxxxxxxx -> +201xxxxxxxxx); anything else is returned trimmed for validation to reject.
+        private static string NormalizeEgyptianPhone(string? phone)
+        {
+            var trimmed = phone?.Trim() ?? string.Empty;
+            return trimmed.StartsWith("01", StringComparison.Ordinal) ? "+20" + trimmed[1..] : trimmed;
         }
 
         // Writes one login attempt to the audit log. The detailed reason is recorded for reviewers
