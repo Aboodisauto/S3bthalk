@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="../S3bthalDataAccessLayer/S3bthalDataAccessLayer.csproj" />
+  <Project Path="../S3bthalkServiceLayer/S3bthalkServiceLayer.csproj" />
+  <Project Path="S3bthalk.csproj" />
+</Solution>

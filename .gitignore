@@ -1,0 +1,22 @@
+# Build output
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
+*.userosscache
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local database backups
+*.bak
+
+# Generated study-guide scripts/output (not part of the application)
+guide/
+
+# Misc
+*.log
+.DS_Store
+Thumbs.db
