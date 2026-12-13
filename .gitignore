@@ -1,3 +1,9 @@
+# Local-only database scripts/backups folders (not part of the published repo)
+/Database/
+/FillingData/
+/Indecies/
+/TableConstraints/
+
 # Build output
 [Bb]in/
 [Oo]bj/
