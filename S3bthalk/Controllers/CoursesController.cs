@@ -45,6 +45,20 @@ namespace S3bthalkDataAccess.Controllers
             (await courseService.CheckEnrollmentAccessAsync(studentId, courseId, GetStudentId(), GetStaffId(), cancellationToken)).ToActionResult();
 
         /// <summary>
+        /// Checks whether the student is currently enrolled in a course (a valid, unexpired enrollment exists).
+        /// </summary>
+        /// <param name="studentId">The student id from the route (used by the StudentOwnership policy).</param>
+        /// <param name="courseId">The course id from the route.</param>
+        /// <param name="cancellationToken">Token used to cancel the request.</param>
+        /// <returns>200 with the check result (IsEnrolled plus the valid enrollment's dates when present); 401 anonymous; 403 neither owner nor staff; 404 unknown student or course.</returns>
+        [HttpGet("student/{studentId:int}/enrolled/{courseId:int}")]
+        [Authorize(Policy = "StudentOwnership")]
+        [ProducesResponseType(200), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(500)]
+        public async Task<ActionResult<EnrollmentCheckResultDTO>> CheckEnrollment(
+            int studentId, int courseId, CancellationToken cancellationToken = default) =>
+            (await courseService.CheckEnrollmentAsync(studentId, courseId, GetStudentId(), GetStaffId(), cancellationToken)).ToActionResult();
+
+        /// <summary>
         /// Partially updates a course. Staff role required. Omitted/blank fields stay unchanged;
         /// ValidityDays 0 clears the validity window (never expires).
         /// </summary>
@@ -70,6 +84,46 @@ namespace S3bthalkDataAccess.Controllers
         public async Task<IActionResult> DeleteCourse(
             int courseId, CancellationToken cancellationToken = default) =>
             (await courseService.DeleteCourseAsync(courseId, GetStaffId(), cancellationToken)).ToActionResult();
+
+        /// <summary>
+        /// Lists every course regardless of publication state. Staff role required.
+        /// </summary>
+        /// <param name="page">1-based page number (default 1).</param>
+        /// <param name="pageSize">Page size, 1–200 (default 50).</param>
+        /// <param name="cancellationToken">Token used to cancel the request.</param>
+        /// <returns>200 with the page of all courses; 400 invalid paging; 401 anonymous; 403 non-staff.</returns>
+        [HttpGet("all")]
+        [ProducesResponseType(200), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(500)]
+        public async Task<ActionResult<List<CourseSummaryDTO>>> GetAllCourses(
+            [FromQuery] int page = 1, [FromQuery] int pageSize = 50, CancellationToken cancellationToken = default) =>
+            (await courseService.GetAllCoursesAsync(GetStaffId(), page, pageSize, cancellationToken)).ToActionResult();
+
+        /// <summary>
+        /// Browses the published-course catalogue (title, thumbnail, price, validity days — null means valid forever).
+        /// </summary>
+        /// <param name="page">1-based page number (default 1).</param>
+        /// <param name="pageSize">Page size, 1–200 (default 50).</param>
+        /// <param name="cancellationToken">Token used to cancel the request.</param>
+        /// <returns>200 with the page of published courses; 400 invalid paging; 401 anonymous; 403 neither student nor staff.</returns>
+        [HttpGet("published")]
+        [ProducesResponseType(200), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(500)]
+        public async Task<ActionResult<List<PublishedCourseDTO>>> GetPublishedCourses(
+            [FromQuery] int page = 1, [FromQuery] int pageSize = 50, CancellationToken cancellationToken = default) =>
+            (await courseService.GetPublishedCoursesAsync(GetStudentId(), GetStaffId(), page, pageSize, cancellationToken)).ToActionResult();
+
+        /// <summary>
+        /// Purchases a published course for the calling student: an optional prepaid code discounts the
+        /// price, and the remainder is deducted from the student's wallet.
+        /// </summary>
+        /// <param name="courseId">The course id from the route.</param>
+        /// <param name="dto">Payment method id and optional prepaid code number.</param>
+        /// <param name="cancellationToken">Token used to cancel the request.</param>
+        /// <returns>200 with the purchase receipt; 400 invalid payment method/code; 401 anonymous; 403 staff token; 404 unknown course; 409 already enrolled / not active / unpublished / insufficient wallet / code reused.</returns>
+        [HttpPost("{courseId:int}/purchase")]
+        [ProducesResponseType(200), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(500)]
+        public async Task<ActionResult<CoursePurchaseResultDTO>> PurchaseCourse(
+            int courseId, [FromBody] PurchaseCourseRequestDTO dto, CancellationToken cancellationToken = default) =>
+            (await courseService.PurchaseCourseAsync(courseId, dto, GetStudentId(), cancellationToken)).ToActionResult();
 
         // Student id carried by the caller's JWT (null for staff-only tokens), or null when absent/invalid.
         private int? GetStudentId() =>

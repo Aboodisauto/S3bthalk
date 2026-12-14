@@ -27,7 +27,8 @@ A learning-platform API for students, courses, lessons and learning content (vid
 
 - **Authentication** — BCrypt password hashing, JWT access tokens, persisted refresh tokens, per-IP rate limiting on login/register.
 - **Student accounts** — self-registration, staff roster per course, staff find-student summary with enrollments, owner/staff profile reads, transactional account deletion.
-- **Courses** — a student's active enrolled courses, a single-course enrollment access check, staff partial updates (PATCH), and soft deletion (deactivation).
+- **Courses** — staff catalogue of all courses, student browsing of published courses, a student's active enrolled courses, enrollment/access checks, self-purchase with wallet + optional prepaid code, staff partial updates (PATCH), and soft deletion (deactivation).
+- **Prepaid codes** — student-only pre-purchase check: exists? free (100%) or percentage discount? for which course? already used by you?
 - **Lessons & learning content** — slim course-contents preview, gated content URLs (valid enrollment + prerequisite exam), lesson view recording with `MaxViews` enforcement, staff lesson create/update/delete.
 - **Security audit trail** — every login attempt, authorization denial, anonymous hit on a protected endpoint and rate-limited request is persisted in `AuditLogs` and reviewable via a staff-only endpoint.
 
@@ -45,14 +46,14 @@ A learning-platform API for students, courses, lessons and learning content (vid
 ```
 S3bthalk/
 ├── S3bthalk/                     # API (Web SDK)
-│   ├── Controllers/              # Auth, Students, Courses, Lessons, AuditLogs
+│   ├── Controllers/              # Auth, Students, Courses, Lessons, PrepaidCodes, AuditLogs
 │   ├── Middleware/               # AuditMiddleware (401/403/429 capture)
 │   ├── Policies/                 # StudentOwnership authorization policy
 │   ├── Extensions/               # DI registrations (AddS3bthalkServices)
 │   └── Helpers/                  # ServiceResult → HTTP mapping, JSON options
 ├── S3bthalkServiceLayer/         # Business logic
 │   ├── Services/                 # AuthService, StudentServices, CourseService, LessonService, AuditService, TokenService
-│   ├── DTOs/                     # Auth, Students, Courses, Lessons, Audit
+│   ├── DTOs/                     # Auth, Students, Courses, Lessons, PrepaidCodes, Audit
 │   └── Helpers/                  # DbErrorHelper, FailureLogger, EnrollmentValidity, StringExtensions
 └── S3bthalDataAccessLayer/       # EF Core entities + DbContext (database-first)
     └── Models/
@@ -177,8 +178,12 @@ An enrollment grants access when the student is `active`, the course is publishe
 
 | Method & route | Access | Description |
 |---|---|---|
+| `GET /api/Courses/all?page&pageSize` | Staff | **All** courses, published or not (full summaries incl. `isPublished`), ordered by grade/name, paged. |
+| `GET /api/Courses/published?page&pageSize` | Student or staff | Published catalogue for browsing: `courseId, name, thumbnailUrl, price, validityDays` (`null` = valid forever). Ordered by name, paged. |
 | `GET /api/Courses/student/{studentId}` | Owner or staff | Published courses the student is actively enrolled in and within validity, with computed expiry and remaining days. Non-active student → `409`. |
 | `GET /api/Courses/student/{studentId}/access/{courseId}` | Owner or staff | Single-enrollment access check. Always `200` with `hasAccess` + `reason` (`Active`, `StudentNotActive`, `CourseInactive`, `NotEnrolled`, `EnrollmentInactive`, `Expired`) and expiry/remaining-days when enrolled. Unknown student/course → `404`. |
+| `GET /api/Courses/student/{studentId}/enrolled/{courseId}` | Owner or staff | Simple factual check: `isEnrolled` = a currently valid (flagged-active, unexpired) enrollment exists, plus that enrollment's dates when present. Use it to toggle Buy/Enrolled UI states; the access check above answers the richer "can I learn now?" question. Expired-only history → `isEnrolled: false`. |
+| `POST /api/Courses/{courseId}/purchase` | Student (self only) | Buy a published course: `{ paymentMethodId, prepaidCodeNumber? }`. An optional prepaid code discounts first (percentage or free, course-bound codes only for their course, once per student), the remainder is deducted from the student's wallet and the active enrollment created — atomically in one transaction. Already validly enrolled → `409` (no double charge); expired enrollments are deactivated in-transaction so repurchase works. Returns a receipt (paid amount, remaining wallet balance, computed expiry). Staff tokens → `403`. |
 | `PATCH /api/Courses/{courseId}` | Staff | Partial update (omitted/blank = unchanged; `validityDays: 0` clears the window to "never expires"). Unknown grade/track → `400`, duplicate (grade, name) → `409`. Returns the updated summary. |
 | `DELETE /api/Courses/{courseId}` | Staff | Soft delete: sets `IsPublished = false`. Enrollments/lessons are preserved; the course leaves active lists and fails access checks. Idempotent. |
 
@@ -189,6 +194,14 @@ An enrollment grants access when the student is `active`, the course is publishe
   "enrolledAt": "2026-09-01T10:00:00", "expiresAt": "2027-09-01T10:00:00",
   "validityDays": 365, "remainingDays": 300 }
 ```
+
+### Prepaid codes
+
+| Method & route | Access | Description |
+|---|---|---|
+| `POST /api/PrepaidCodes/check` | Logged-in student only (staff → `403`, anonymous → `401`) | Read-only pre-purchase check: `{ codeNumber, courseId? }` → `exists`, `isValid`, `reason` (`Valid` / `NotFound` / `Inactive` / `WrongCourse` / `AlreadyRedeemed`), human-readable `message`, `isFree`, `discountPercentage`, code type name, and the course scope (`courseId`/`courseName`, null = any course). A missing code is a successful `200` with `exists: false`. |
+
+**How check + purchase work together:** checking never redeems anything — it just predicts. Purchase re-validates everything (existence, active, course scope, not yet redeemed by you) and is the only operation that records usage, by inserting the enrollment with `CodeID` + `UsedCode = true` in the purchase transaction. There is no counter column on `PrepaidCodes`: "times used" is the count of enrollment rows carrying that `CodeID`. Codes stay active and reusable across students, but each student may redeem a given code once — after a successful purchase, checking it again returns `reason: "AlreadyRedeemed"` with message *"This prepaid code is already used by you."* Because checking holds no reservation, purchase remains the source of truth (e.g. insufficient wallet balance is only detected there).
 
 ### Lessons & learning content
 
@@ -259,6 +272,8 @@ Built incrementally, in order:
 4. **Audit logging** — persistent trail for logins, denials and throttling, plus login/register rate limiting and a staff review endpoint.
 5. **Lesson endpoints** — slim course preview, staff lesson CRUD.
 6. **Registration & learning flow** — student self-registration, gated lesson contents, prerequisite-exam gating, and view counting with `MaxViews` enforcement.
+7. **Course catalogue & purchase** — staff all-courses list, student published-course browsing, and self-purchase (wallet deduction + optional prepaid code, atomically with enrollment creation; repurchase after expiry supported).
+8. **Prepaid-code check & enrollment check** — student-only code inspection (free vs. discount, already-used detection with a plain-language message) and a simple `isEnrolled` lookup by student + course.
 
 Every step was verified live against the database with temporary users before cleanup.
 
@@ -273,7 +288,8 @@ Every step was verified live against the database with temporary users before cl
 
 - No content CRUD yet — lesson contents are seeded/managed in SQL; `Content.MaxViews` is returned as metadata but not enforced (there is no per-content view tracking table; lesson-level `MaxViews` is enforced).
 - No refresh-token exchange/logout endpoint yet (login issues and stores refresh tokens).
-- Not yet built: enrollment creation & prepaid codes, exams/questions/attempts endpoints, people/staff management, courses catalogue browsing for students.
+- Not yet built: exams/questions/attempts endpoints, people/staff management, and prepaid-code creation/management (codes are seeded in SQL).
+- No wallet top-up endpoint yet — new students start with a 0 balance and cannot purchase until funds are added by another channel.
 - CORS is present in configuration but not yet wired in the pipeline.
 - Secrets currently live in `appsettings.json` (and the scaffolded DbContext carries a hard-coded fallback connection string) — move to environment variables/user-secrets before any public deployment.
 - No automated test project yet; verification is done with live integration tests against the database.

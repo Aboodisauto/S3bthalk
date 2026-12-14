@@ -90,6 +90,18 @@ namespace S3bthalkServiceLayer.Services
                     person.Id, person.Email!, person.StudentId, person.StaffId, person.StaffType);
                 var refresh = _tokenService.CreateRefreshToken();
 
+                //refresh tokens with the same personid cannot exist so we delete the old one and a new one
+
+                var refreshTokenRow = await _context.RefreshTokens
+                    .Where(r => r.PersonId == person.Id)
+                    .FirstOrDefaultAsync(cancellationToken);
+
+                if(refreshTokenRow != null)
+                {
+                    _context.Remove(refreshTokenRow);
+                    await _context.SaveChangesAsync(cancellationToken);
+                }
+
                 _context.RefreshTokens.Add(new RefreshToken
                 {
                     PersonId = person.Id,
