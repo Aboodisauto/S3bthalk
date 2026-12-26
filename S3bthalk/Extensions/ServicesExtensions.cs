@@ -40,6 +40,14 @@ namespace S3bthalk.Extensions
             services.AddScoped<IAuditService, AuditService>();
             services.AddScoped<ILessonService, LessonService>();
             services.AddScoped<IPrepaidCodeService, PrepaidCodeService>();
+            services.AddScoped<IStaffService, StaffService>();
+
+            // Dummy gateway for development: reachable only via PaymentsDevController, which 404s
+            // outside Development. For production, bind the real provider (Paymob/Kashier/Fawry)
+            // implementation to IExternalPaymentGateway instead — callers stay unchanged.
+            services.AddScoped<IExternalPaymentGateway, FakePaymentGateway>();
+            services.AddScoped<IPaymentService, PaymentService>();
+            services.AddScoped<ILookupService, LookupService>();
 
             return services;
         }

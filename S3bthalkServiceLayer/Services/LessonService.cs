@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using S3bthalkDataAccess.Models;
 using S3bthalkServiceLayer.Common;
+using S3bthalkServiceLayer.DTOs.Audit;
 using S3bthalkServiceLayer.DTOs.Lessons;
 using S3bthalkServiceLayer.Helpers;
 
@@ -12,14 +13,17 @@ namespace S3bthalkServiceLayer.Services
     /// video durations only — no URLs, descriptions or limits) projected in a single query. Actual
     /// content URLs come from the gated per-lesson endpoint, which resolves access through the course
     /// access check (valid enrollment, published course, active student) plus the lesson's prerequisite
-    /// exam, falling back to free-preview lessons. Create/update responses are built from the tracked
+    /// exam, falling back to free-preview lessons: a student who is not (validly) enrolled in a
+    /// published course may still browse its free-preview lessons and their contents, while every
+    /// other lesson stays locked until purchase. Create/update responses are built from the tracked
     /// entity that was just saved — no re-query. Writes are staff-only and validate order uniqueness
     /// and same-course prerequisite exams before saving; deletion refuses lessons that still have exams.
     /// </summary>
-    public class LessonService(S3bthalkDbContext context, ICourseService courseService, ILogger<LessonService> logger) : ILessonService
+    public class LessonService(S3bthalkDbContext context, ICourseService courseService, IAuditService auditService, ILogger<LessonService> logger) : ILessonService
     {
         private readonly S3bthalkDbContext _context = context ?? throw new ArgumentNullException(nameof(context));
         private readonly ICourseService _courseService = courseService ?? throw new ArgumentNullException(nameof(courseService));
+        private readonly IAuditService _auditService = auditService ?? throw new ArgumentNullException(nameof(auditService));
         private readonly ILogger<LessonService> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
         // ContentTypes.TypeName of the video type (seeded id 1); matched by name so projections stay
@@ -31,8 +35,9 @@ namespace S3bthalkServiceLayer.Services
 
         /// <summary>
         /// Previews a course's lessons (name, order, free-preview flag, content titles/types/video durations).
-        /// Staff see all; a student with valid access sees all; other students only free previews of a
-        /// published course; a non-active student is rejected (403).
+        /// Staff see all; a student with valid access sees all; a student without a currently valid
+        /// enrollment (not enrolled, expired, or inactive enrollment) sees only the free previews of
+        /// a published course; a non-active student is rejected (403).
         /// </summary>
         /// <param name="courseId"><c>Courses.id</c> (must be positive).</param>
         /// <param name="requestingStudentId">Student id from the caller's claims, if a student.</param>
@@ -60,6 +65,9 @@ namespace S3bthalkServiceLayer.Services
                     return ServiceResult<List<LessonPreviewDTO>>.Failure(404, "Course not found.");
                 }
 
+                // Decide how much of the course this caller may see:
+                // staff and validly enrolled students see everything; everyone else only the
+                // free previews (and only of a published course).
                 var freePreviewOnly = true;
                 if (requestingStaffId is > 0)
                 {
@@ -82,14 +90,29 @@ namespace S3bthalkServiceLayer.Services
                                 FailureLogger.ReportRejection(_logger, operation, "student is not active");
                                 return ServiceResult<List<LessonPreviewDTO>>.Failure(403, "Student is not active.");
                             case "CourseInactive":
-                                // Unpublished courses are invisible to students, previews included.
-                                return ServiceResult<List<LessonPreviewDTO>>.Success(new List<LessonPreviewDTO>());
+                                // Unpublished courses are invisible to students, previews included —
+                                // reported as not found, matching the course details endpoint.
+                                FailureLogger.ReportRejection(_logger, operation, "course is not published");
+                                return ServiceResult<List<LessonPreviewDTO>>.Failure(404, "Course not found.");
                             default: // Expired (lazily deactivated by the check), EnrollmentInactive, NotEnrolled
                                 freePreviewOnly = isPublished.Value;
                                 break;
                         }
                     }
-                    // A failed check (e.g. stale token whose student no longer exists) falls back to previews.
+                    else
+                    {
+                        // A failed check (e.g. stale token whose student no longer exists) falls back
+                        // to free previews of a published course — never to the full list.
+                        freePreviewOnly = isPublished.Value;
+                    }
+                }
+
+                // Free previews are a published-course surface: an unpublished course shows
+                // students nothing at all (staff already bypassed this above).
+                if (freePreviewOnly && !isPublished.Value)
+                {
+                    FailureLogger.ReportRejection(_logger, operation, "course is not published");
+                    return ServiceResult<List<LessonPreviewDTO>>.Failure(404, "Course not found.");
                 }
 
                 var lessons = await ProjectPreviews(courseId, freePreviewOnly)
@@ -111,8 +134,9 @@ namespace S3bthalkServiceLayer.Services
         }
 
         /// <summary>
-        /// Returns a lesson's actual contents with URLs, gated by staff role, a valid enrollment with its
-        /// prerequisite exam (when set) passed, or the lesson being a free preview.
+        /// Returns a lesson's actual contents with URLs, gated by staff role, a valid enrollment in
+        /// the lesson's course with its prerequisite exam (when set) passed, or the lesson being a
+        /// free preview in a published course.
         /// </summary>
         /// <param name="lessonId"><c>Lessons.id</c> (must be positive).</param>
         /// <param name="requestingStudentId">Student id from the caller's claims, if a student.</param>
@@ -337,6 +361,17 @@ namespace S3bthalkServiceLayer.Services
 
                 _logger.LogInformation("Lesson {LessonId} created in course {CourseId} at order {OrderIndex}",
                     lesson.Id, courseId, orderIndex);
+                await _auditService.LogAsync(new AuditEventDTO
+                {
+                    EventType = AuditEventTypes.LessonCreated,
+                    Outcome = AuditOutcomes.Success,
+                    StatusCode = 200,
+                    TargetType = "Lesson",
+                    TargetId = lesson.Id,
+                    HttpMethod = "POST",
+                    RequestPath = $"/api/Lessons/course/{courseId}",
+                    Details = $"StaffId={requestingStaffId};CourseId={courseId};OrderIndex={orderIndex}"
+                }, cancellationToken);
 
                 return ServiceResult<LessonSummaryDTO>.Success(ToSummary(lesson));
             }
@@ -426,6 +461,9 @@ namespace S3bthalkServiceLayer.Services
                     }
                 }
 
+                // Snapshot for the audit trail (changed fields) before applying the patch.
+                var before = (lesson.LessonName, lesson.LessonDescription, lesson.OrderIndex, lesson.IsFreePreview, lesson.RequiredExamId, lesson.MaxViews);
+
                 lesson.LessonName = string.IsNullOrWhiteSpace(dto.LessonName) ? lesson.LessonName : dto.LessonName.Trim();
                 lesson.LessonDescription = string.IsNullOrWhiteSpace(dto.LessonDescription) ? lesson.LessonDescription : dto.LessonDescription.Trim();
                 if (dto.OrderIndex.HasValue)
@@ -444,6 +482,26 @@ namespace S3bthalkServiceLayer.Services
                 {
                     return DbErrorHelper.Translate<LessonSummaryDTO>(ex, _logger, operation);
                 }
+
+                var changedFields = new List<string>();
+                if (lesson.LessonName != before.LessonName) changedFields.Add("LessonName");
+                if (lesson.LessonDescription != before.LessonDescription) changedFields.Add("LessonDescription");
+                if (lesson.OrderIndex != before.OrderIndex) changedFields.Add("OrderIndex");
+                if (lesson.IsFreePreview != before.IsFreePreview) changedFields.Add("IsFreePreview");
+                if (lesson.RequiredExamId != before.RequiredExamId) changedFields.Add("RequiredExamId");
+                if (lesson.MaxViews != before.MaxViews) changedFields.Add("MaxViews");
+
+                await _auditService.LogAsync(new AuditEventDTO
+                {
+                    EventType = AuditEventTypes.LessonUpdated,
+                    Outcome = AuditOutcomes.Success,
+                    StatusCode = 200,
+                    TargetType = "Lesson",
+                    TargetId = lessonId,
+                    HttpMethod = "PATCH",
+                    RequestPath = $"/api/Lessons/{lessonId}",
+                    Details = $"StaffId={requestingStaffId};CourseId={lesson.CourseId};ChangedFields={string.Join(",", changedFields)}"
+                }, cancellationToken);
 
                 return ServiceResult<LessonSummaryDTO>.Success(ToSummary(lesson));
             }
@@ -530,6 +588,17 @@ namespace S3bthalkServiceLayer.Services
 
                 _logger.LogInformation("Lesson {LessonId} removed from course {CourseId} (with its contents and views)",
                     lessonId, target.CourseId);
+                await _auditService.LogAsync(new AuditEventDTO
+                {
+                    EventType = AuditEventTypes.LessonDeleted,
+                    Outcome = AuditOutcomes.Success,
+                    StatusCode = 200,
+                    TargetType = "Lesson",
+                    TargetId = lessonId,
+                    HttpMethod = "DELETE",
+                    RequestPath = $"/api/Lessons/{lessonId}",
+                    Details = $"StaffId={requestingStaffId};CourseId={target.CourseId}"
+                }, cancellationToken);
                 return ServiceResult.Success();
             }
             catch (OperationCanceledException)
@@ -550,7 +619,7 @@ namespace S3bthalkServiceLayer.Services
         // Single gate for the contents/view endpoints. Returns either the resolved context or the
         // (code, message) failure the caller should surface verbatim. Reuses the course access check
         // (valid enrollment, lazy expiry deactivation) and then applies the prerequisite-exam rule;
-        // free-preview lessons remain reachable without an enrollment.
+        // free-preview lessons remain reachable without an enrollment (the pre-purchase browse).
         private async Task<(LessonAccessContext? Context, (int Code, string Message)? Failure)> ResolveLessonAccessAsync(
             int lessonId, int? requestingStudentId, int? requestingStaffId, string operation, CancellationToken cancellationToken)
         {
@@ -609,6 +678,8 @@ namespace S3bthalkServiceLayer.Services
                 return (Context(isStaff: false, hasFullAccess: true), null);
             }
 
+            // Pre-purchase browse: a free-preview lesson's contents are open to any student,
+            // enrolled or not (view recording then counts against this lesson like any other).
             if (lesson.IsFreePreview)
                 return (Context(isStaff: false, hasFullAccess: false), null);
 

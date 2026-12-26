@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using S3bthalkDataAccess.Models;
 using S3bthalkServiceLayer.Common;
+using S3bthalkServiceLayer.DTOs.Audit;
 using S3bthalkServiceLayer.DTOs.Students;
 using S3bthalkServiceLayer.Helpers;
 
@@ -15,9 +16,10 @@ namespace S3bthalkServiceLayer.Services
     /// <c>EnrolledAt + Courses.ValidityDays</c> — a null <c>ValidityDays</c> falls back to the stored
     /// <c>Enrollments.ExpiresAt</c>, and null there too means the enrollment never expires.
     /// </summary>
-    public class StudentServices(S3bthalkDbContext context, ILogger<StudentServices> logger) : IStudentService
+    public class StudentServices(S3bthalkDbContext context, IAuditService auditService, ILogger<StudentServices> logger) : IStudentService
     {
         private readonly S3bthalkDbContext _context = context ?? throw new ArgumentNullException(nameof(context));
+        private readonly IAuditService _auditService = auditService ?? throw new ArgumentNullException(nameof(auditService));
         private readonly ILogger<StudentServices> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
         // Stored student statuses (database CHECK constraint). Compared ordinally to match the constraint exactly.
@@ -346,6 +348,18 @@ namespace S3bthalkServiceLayer.Services
                     await transaction.CommitAsync(cancellationToken);
                     _logger.LogInformation("Deleted student {StudentId} (person {PersonId}, personRemoved {PersonRemoved})",
                         studentId, target.PersonId, personRemoved);
+                    await _auditService.LogAsync(new AuditEventDTO
+                    {
+                        EventType = AuditEventTypes.StudentDeleted,
+                        Outcome = AuditOutcomes.Success,
+                        StatusCode = 200,
+                        ActorPersonId = target.PersonId,
+                        TargetType = "Student",
+                        TargetId = studentId,
+                        HttpMethod = "DELETE",
+                        RequestPath = $"/api/Students/{studentId}",
+                        Details = $"PersonId={target.PersonId};PersonRemoved={personRemoved};ByStaff={requestingStaffId is > 0}"
+                    }, cancellationToken);
                     return ServiceResult.Success();
                 }
                 catch (DbUpdateException ex)

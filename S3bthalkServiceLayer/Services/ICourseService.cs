@@ -26,10 +26,12 @@ namespace S3bthalkServiceLayer.Services
             int studentId, int? requestingStudentId, int? requestingStaffId, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Checks whether one student's enrollment in one course currently grants access.
-        /// The caller must be the student or a staff member. Denied checks are successful results
-        /// with <c>HasAccess = false</c> and a reason (StudentNotActive, CourseInactive, NotEnrolled,
-        /// EnrollmentInactive or Expired); only unknown student/course ids fail (404).
+        /// The single enrollment check for one student in one course: whether a currently valid
+        /// enrollment exists (<c>IsEnrolled</c>/<c>EnrollmentId</c>) and whether it currently grants
+        /// access (<c>HasAccess</c>). The caller must be the student or a staff member. Denied checks
+        /// are successful results with <c>HasAccess = false</c> and a reason (StudentNotActive,
+        /// CourseInactive, NotEnrolled, EnrollmentInactive or Expired); only unknown student/course
+        /// ids fail (404).
         /// An expired enrollment (validity length passed) is lazily deactivated
         /// (<c>Enrollments.IsActive = false</c>) as a side effect; repeat checks still report Expired.
         /// </summary>
@@ -78,17 +80,33 @@ namespace S3bthalkServiceLayer.Services
             int? requestingStaffId, int page = 1, int pageSize = 50, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Browses the published-course catalogue (title, thumbnail, price, validity days — null means
-        /// valid forever). Available to staff and to any authenticated student.
+        /// Browses the published-course catalogue with optional filters (name contains, grade,
+        /// academic track, price range, release-date range over <c>CreatedAt</c>) and ordering
+        /// (name / price / newest / oldest), one page at a time. Available to staff and to any
+        /// authenticated student.
         /// </summary>
         /// <param name="requestingStudentId">Student id from the caller's claims, if the caller is a student.</param>
         /// <param name="requestingStaffId">Staff id from the caller's claims, if the caller is staff.</param>
-        /// <param name="page">1-based page number (must be at least 1).</param>
-        /// <param name="pageSize">Page size (1–200; larger values are clamped to 200).</param>
+        /// <param name="filter">Paging plus the optional catalogue filters; every filter is optional.</param>
         /// <param name="cancellationToken">Token used to cancel the database round-trip.</param>
-        /// <returns>One page of published courses; 400 for invalid paging, 403 when the caller is neither student nor staff.</returns>
+        /// <returns>One page of published courses; 400 for invalid paging/filter values or ordering, 403 when the caller is neither student nor staff.</returns>
         Task<ServiceResult<List<PublishedCourseDTO>>> GetPublishedCoursesAsync(
-            int? requestingStudentId, int? requestingStaffId, int page = 1, int pageSize = 50, CancellationToken cancellationToken = default);
+            int? requestingStudentId, int? requestingStaffId, PublishedCoursesFilterDTO filter, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// The course details page for one course: full course information, lesson counts
+        /// (total and free-preview), and — for student callers — their own enrollment state
+        /// (<c>IsEnrolled</c>/<c>HasAccess</c>) so the UI can show Buy vs Open correctly.
+        /// Staff may view any course; students only published ones (unpublished courses are
+        /// reported as not found, so drafts stay invisible in the catalogue).
+        /// </summary>
+        /// <param name="courseId"><c>Courses.id</c> (must be positive).</param>
+        /// <param name="requestingStudentId">Student id from the caller's claims, if the caller is a student.</param>
+        /// <param name="requestingStaffId">Staff id from the caller's claims, if the caller is staff.</param>
+        /// <param name="cancellationToken">Token used to cancel the database round-trips.</param>
+        /// <returns>The course details; 403 when the caller is neither student nor staff, 404 for an unknown course (or an unpublished course requested by a student).</returns>
+        Task<ServiceResult<CourseDetailsDTO>> GetCourseDetailsAsync(
+            int courseId, int? requestingStudentId, int? requestingStaffId, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Purchases a published course for the calling student (self-service only): an optional prepaid
@@ -104,20 +122,5 @@ namespace S3bthalkServiceLayer.Services
         /// <returns>The purchase receipt; 400 invalid payment method/code, 403 non-student caller, 404 unknown student/course, 409 already enrolled / not active / unpublished / insufficient wallet / code already redeemed.</returns>
         Task<ServiceResult<CoursePurchaseResultDTO>> PurchaseCourseAsync(
             int courseId, PurchaseCourseRequestDTO dto, int? requestingStudentId, CancellationToken cancellationToken = default);
-
-        /// <summary>
-        /// Checks whether a student is currently enrolled in a course: an enrollment row exists that is
-        /// flagged active and still within its validity window (computed from <c>EnrolledAt + ValidityDays</c>).
-        /// This is the factual counterpart of the purchase guard — purchase rejects with 409 exactly when
-        /// this check would return IsEnrolled = true. The caller must be that student or a staff member.
-        /// </summary>
-        /// <param name="studentId"><c>Students.id</c> (must be positive).</param>
-        /// <param name="courseId"><c>Courses.id</c> (must be positive).</param>
-        /// <param name="requestingStudentId">Student id from the caller's claims, if the caller is a student.</param>
-        /// <param name="requestingStaffId">Staff id from the caller's claims, if the caller is staff.</param>
-        /// <param name="cancellationToken">Token used to cancel the database round-trips.</param>
-        /// <returns>The enrollment check result; 404 for unknown student/course, 403 for a caller who is neither owner nor staff.</returns>
-        Task<ServiceResult<EnrollmentCheckResultDTO>> CheckEnrollmentAsync(
-            int studentId, int courseId, int? requestingStudentId, int? requestingStaffId, CancellationToken cancellationToken = default);
     }
 }

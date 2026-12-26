@@ -30,7 +30,7 @@ namespace S3bthalkDataAccess.Controllers
 
         /// <summary>
         /// Gets a lesson's actual contents (URLs) for learning. Requires staff role, a valid enrollment
-        /// with the prerequisite exam (when set) passed, or a free-preview lesson.
+        /// in the lesson's course with the prerequisite exam (when set) passed, or a free-preview lesson.
         /// </summary>
         /// <param name="lessonId">The lesson id from the route.</param>
         /// <param name="cancellationToken">Token used to cancel the request.</param>

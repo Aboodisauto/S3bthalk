@@ -22,5 +22,20 @@ namespace S3bthalkServiceLayer.DTOs.Courses
         /// <c>null</c> means the course never expires ("valid forever").
         /// </summary>
         public int? ValidityDays { get; set; }
+
+        /// <summary><c>Courses.Grade</c> id (also usable as a catalogue filter value).</summary>
+        public int GradeId { get; set; }
+
+        /// <summary>Name of the course grade (<c>Grades.GradeName</c>).</summary>
+        public string GradeName { get; set; } = null!;
+
+        /// <summary><c>Courses.AcademicTrack</c> id (also usable as a catalogue filter value).</summary>
+        public int AcademicTrackId { get; set; }
+
+        /// <summary>Name of the course academic track (<c>AcademicTracks.TrackName</c>).</summary>
+        public string AcademicTrackName { get; set; } = null!;
+
+        /// <summary><c>Courses.CreatedAt</c> — the release date the catalogue filters/sorts by.</summary>
+        public DateTime CreatedAt { get; set; }
     }
 }

@@ -9,12 +9,15 @@ namespace S3bthalk.Middleware
 {
     /// <summary>
     /// Records denied requests that never reach a service (authorization-policy denials, anonymous
-    /// hits on protected endpoints, rate-limited logins) so forbidden-access attempts are visible in
-    /// the audit log regardless of which layer rejected them. Login outcomes are excluded because
-    /// <c>AuthService</c> already audits them with their detailed reason — except 429s, which the rate
-    /// limiter rejects before the service runs. The response is never modified, and audit-write
-    /// failures are logged and swallowed (see <c>AuditService.LogAsync</c>).
-    /// Pipeline position: after authentication/authorization, wrapping the rate limiter and endpoints.
+    /// hits on protected endpoints, rate-limited logins) and failed purchase attempts (400/409 on the
+    /// purchase route: invalid code/payment method, insufficient wallet, already enrolled), so
+    /// forbidden-access and payment-abuse attempts are visible in the audit log regardless of which
+    /// layer rejected them. Login outcomes are excluded because <c>AuthService</c> already audits them
+    /// with their detailed reason — except 429s, which the rate limiter rejects before the service runs.
+    /// Successful purchases are audited by <c>CourseService</c> itself. The response is never modified,
+    /// and audit-write failures are logged and swallowed (see <c>AuditService.LogAsync</c>).
+    /// Pipeline position: before authentication/authorization, wrapping them plus the rate limiter and
+    /// endpoints, because those layers short-circuit rejected requests without calling downstream middleware.
     /// </summary>
     public sealed class AuditMiddleware
     {
@@ -37,7 +40,8 @@ namespace S3bthalk.Middleware
 
         /// <summary>
         /// Runs the rest of the pipeline, then audits the request when it was rejected with
-        /// 401 (unauthenticated), 403 (forbidden) or 429 (rate limited).
+        /// 401 (unauthenticated), 403 (forbidden) or 429 (rate limited), or when a purchase
+        /// attempt failed with 400/409.
         /// </summary>
         /// <param name="context">The current HTTP context (user already authenticated by earlier middleware).</param>
         /// <returns>A task that completes when the response and any audit write have finished.</returns>
@@ -48,14 +52,26 @@ namespace S3bthalk.Middleware
             await _next(context);
 
             var statusCode = context.Response.StatusCode;
-            if (statusCode is not (401 or 403 or 429))
-                return;
 
             var path = context.Request.Path.Value ?? "/";
-            var isLoginAttempt = HttpMethods.IsPost(context.Request.Method)
+
+            var isLoginAttempt =
+                HttpMethods.IsPost(context.Request.Method)
                 && path.Equals("/api/Auth/login", StringComparison.OrdinalIgnoreCase);
+
             if (isLoginAttempt && statusCode != 429)
                 return; // AuthService audits login successes/failures with detailed reasons.
+
+            var isPurchaseAttempt = IsPurchasePath(context.Request.Method, path);
+
+            var isAuditedStatus = statusCode is 401 or 403 or 429;
+
+            var isFailedPurchase =
+                isPurchaseAttempt
+                && statusCode is 400 or 409;
+
+            if (!isAuditedStatus && !isFailedPurchase)
+                return;
 
             try
             {
@@ -78,24 +94,50 @@ namespace S3bthalk.Middleware
                 }
 
                 var policy = endpoint?.Metadata.GetMetadata<IAuthorizeData>()?.Policy;
+
                 var reason = statusCode switch
                 {
+                    400 => "BadRequest",
                     401 => "Unauthenticated",
                     403 => string.IsNullOrWhiteSpace(policy) ? "Forbidden" : policy,
+                    409 => "Conflict",
                     429 => "RateLimited",
                     _ => "Denied"
                 };
 
+                string eventType;
+                string outcome;
+
+                if (isFailedPurchase)
+                {
+                    eventType = AuditEventTypes.PurchaseFailed;
+                    outcome = AuditOutcomes.Failure;
+                }
+                else if (statusCode == 401)
+                {
+                    eventType = AuditEventTypes.AuthenticationFailed;
+                    outcome = AuditOutcomes.Failure;
+                }
+                else if (statusCode == 403)
+                {
+                    eventType = AuditEventTypes.AuthorizationDenied;
+                    outcome = AuditOutcomes.Denied;
+                }
+                else if (statusCode == 429)
+                {
+                    eventType = AuditEventTypes.RateLimited;
+                    outcome = AuditOutcomes.Failure;
+                }
+                else
+                {
+                    eventType = AuditEventTypes.AuthorizationDenied;
+                    outcome = AuditOutcomes.Denied;
+                }
+
                 await auditService.LogAsync(new AuditEventDTO
                 {
-                    EventType = statusCode switch
-                    {
-                        401 => AuditEventTypes.AuthenticationFailed,
-                        403 => AuditEventTypes.AuthorizationDenied,
-                        429 => AuditEventTypes.RateLimited,
-                        _ => AuditEventTypes.AuthorizationDenied
-                    },
-                    Outcome = statusCode == 403 ? AuditOutcomes.Denied : AuditOutcomes.Failure,
+                    EventType = eventType,
+                    Outcome = outcome,
                     StatusCode = statusCode,
                     Reason = reason,
                     ActorPersonId = ParseClaim(user, TokenService.PersonIdClaim)
@@ -117,6 +159,29 @@ namespace S3bthalk.Middleware
             {
                 FailureLogger.ReportFailure(_logger, "AuditMiddleware", ex);
             }
+        }
+
+        // True when the request targets POST /api/Courses/{courseId}/purchase.
+        private static bool IsPurchasePath(string method, string path)
+        {
+            if (!HttpMethods.IsPost(method))
+                return false;
+
+            var parts = path.Trim('/').Split('/');
+
+            if (parts.Length != 4)
+                return false;
+
+            if (!parts[0].Equals("api", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!parts[1].Equals("Courses", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!int.TryParse(parts[2], out _))
+                return false;
+
+            return parts[3].Equals("purchase", StringComparison.OrdinalIgnoreCase);
         }
 
         // Parses a positive integer claim, or null when absent/invalid.

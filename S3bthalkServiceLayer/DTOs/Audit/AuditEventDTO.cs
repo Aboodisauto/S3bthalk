@@ -23,6 +23,54 @@ namespace S3bthalkServiceLayer.DTOs.Audit
 
         /// <summary>A new student account was registered.</summary>
         public const string StudentRegistered = "StudentRegistered";
+
+        /// <summary>A course purchase completed (wallet charged at most the discounted price, enrollment created).</summary>
+        public const string CoursePurchased = "CoursePurchased";
+
+        /// <summary>A purchase attempt was rejected (invalid code/payment method, insufficient wallet, already enrolled, inactive student/course).</summary>
+        public const string PurchaseFailed = "PurchaseFailed";
+
+        /// <summary>Staff changed course fields (details list old → new values).</summary>
+        public const string CourseUpdated = "CourseUpdated";
+
+        /// <summary>Staff deactivated a course (soft delete).</summary>
+        public const string CourseDeactivated = "CourseDeactivated";
+
+        /// <summary>Staff created a lesson.</summary>
+        public const string LessonCreated = "LessonCreated";
+
+        /// <summary>Staff changed lesson fields (details list the changed fields).</summary>
+        public const string LessonUpdated = "LessonUpdated";
+
+        /// <summary>Staff removed a lesson (with its contents and views).</summary>
+        public const string LessonDeleted = "LessonDeleted";
+
+        /// <summary>A student account was deleted (by the student or staff).</summary>
+        public const string StudentDeleted = "StudentDeleted";
+
+        /// <summary>An expired enrollment was lazily deactivated (IsActive set to false) by an access/purchase check.</summary>
+        public const string EnrollmentDeactivated = "EnrollmentDeactivated";
+
+        /// <summary>A prepaid-code check came back invalid (not found, inactive, wrong course, or already used by this student) — possible code guessing.</summary>
+        public const string PrepaidCodeCheckFailed = "PrepaidCodeCheckFailed";
+
+        /// <summary>Staff added money to a student's wallet balance.</summary>
+        public const string StaffWalletCredited = "StaffWalletCredited";
+
+        /// <summary>The Development-only fake gateway credited a student's wallet (no real money moved).</summary>
+        public const string FakePaymentCredited = "FakePaymentCredited";
+
+        /// <summary>Staff created a prepaid code (the code number itself is never logged).</summary>
+        public const string PrepaidCodeCreated = "PrepaidCodeCreated";
+
+        /// <summary>Staff changed prepaid code fields (details list the changed fields).</summary>
+        public const string PrepaidCodeUpdated = "PrepaidCodeUpdated";
+
+        /// <summary>Staff removed a prepaid code by deactivating it (the code had redemptions, so history is preserved).</summary>
+        public const string PrepaidCodeDeactivated = "PrepaidCodeDeactivated";
+
+        /// <summary>Staff removed a prepaid code that had never been redeemed (row deleted).</summary>
+        public const string PrepaidCodeDeleted = "PrepaidCodeDeleted";
     }
 
     /// <summary>Outcome names stored in <c>AuditLogs.Outcome</c>.</summary>

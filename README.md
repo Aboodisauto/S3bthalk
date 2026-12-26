@@ -117,6 +117,10 @@ dotnet build S3bthalk/S3bthalk.slnx
 dotnet run --project S3bthalk/S3bthalk.csproj --launch-profile http   # http://localhost:5221
 ```
 
+### CI (GitHub Actions)
+
+`.github/workflows/build.yml` runs on every push/PR to `main` (Windows runner, .NET 10): restore → Release build → publish, uploading the publish output as the `publish-output` artifact (7-day retention). There is **no deploy job yet** — add one (Azure App Service / VPS over SSH / Docker + GHCR) once a hosting target is chosen, with the target's credentials as repository secrets (connection string + JWT secret belong in host configuration/secrets, not in `appsettings.json`).
+
 Swagger UI is available in Development at `/swagger`. Launch the app **from the `S3bthalk/` project folder** so `appsettings.json` is found.
 
 ---
@@ -179,10 +183,10 @@ An enrollment grants access when the student is `active`, the course is publishe
 | Method & route | Access | Description |
 |---|---|---|
 | `GET /api/Courses/all?page&pageSize` | Staff | **All** courses, published or not (full summaries incl. `isPublished`), ordered by grade/name, paged. |
-| `GET /api/Courses/published?page&pageSize` | Student or staff | Published catalogue for browsing: `courseId, name, thumbnailUrl, price, validityDays` (`null` = valid forever). Ordered by name, paged. |
+| `GET /api/Courses/published?page&pageSize&name&gradeId&academicTrackId&minPrice&maxPrice&releasedFrom&releasedTo&sortBy` | Student or staff | Published catalogue for browsing, with optional filters (name contains, grade, academic track, price range, release-date range over `CreatedAt`) and ordering (`name` default / `price` / `newest` / `oldest`). Cards carry `courseId, name, thumbnailUrl, price, validityDays` (`null` = valid forever), grade/track ids + names and `createdAt`, paged. Invalid ranges/ordering → `400`. |
+| `GET /api/Courses/{courseId}` | Student (published only) or staff (any) | Course details page: full course info plus `lessonsCount`/`freePreviewLessonsCount` and, for student callers, their `isEnrolled`/`hasAccess` (drives Buy vs Open). Unpublished course for a student → `404`. |
 | `GET /api/Courses/student/{studentId}` | Owner or staff | Published courses the student is actively enrolled in and within validity, with computed expiry and remaining days. Non-active student → `409`. |
-| `GET /api/Courses/student/{studentId}/access/{courseId}` | Owner or staff | Single-enrollment access check. Always `200` with `hasAccess` + `reason` (`Active`, `StudentNotActive`, `CourseInactive`, `NotEnrolled`, `EnrollmentInactive`, `Expired`) and expiry/remaining-days when enrolled. Unknown student/course → `404`. |
-| `GET /api/Courses/student/{studentId}/enrolled/{courseId}` | Owner or staff | Simple factual check: `isEnrolled` = a currently valid (flagged-active, unexpired) enrollment exists, plus that enrollment's dates when present. Use it to toggle Buy/Enrolled UI states; the access check above answers the richer "can I learn now?" question. Expired-only history → `isEnrolled: false`. |
+| `GET /api/Courses/student/{studentId}/access/{courseId}` | Owner or staff | The single enrollment check. Always `200` with `isEnrolled` + `enrollmentId` (a currently valid, flagged-active unexpired enrollment exists — use for Buy/Enrolled UI toggles; expired-only history → `isEnrolled: false`) and `hasAccess` + `reason` (`Active`, `StudentNotActive`, `CourseInactive`, `NotEnrolled`, `EnrollmentInactive`, `Expired`) for "can I learn now?", plus expiry/remaining-days when enrolled. Unknown student/course → `404`. |
 | `POST /api/Courses/{courseId}/purchase` | Student (self only) | Buy a published course: `{ paymentMethodId, prepaidCodeNumber? }`. An optional prepaid code discounts first (percentage or free, course-bound codes only for their course, once per student), the remainder is deducted from the student's wallet and the active enrollment created — atomically in one transaction. Already validly enrolled → `409` (no double charge); expired enrollments are deactivated in-transaction so repurchase works. Returns a receipt (paid amount, remaining wallet balance, computed expiry). Staff tokens → `403`. |
 | `PATCH /api/Courses/{courseId}` | Staff | Partial update (omitted/blank = unchanged; `validityDays: 0` clears the window to "never expires"). Unknown grade/track → `400`, duplicate (grade, name) → `409`. Returns the updated summary. |
 | `DELETE /api/Courses/{courseId}` | Staff | Soft delete: sets `IsPublished = false`. Enrollments/lessons are preserved; the course leaves active lists and fails access checks. Idempotent. |
@@ -190,6 +194,7 @@ An enrollment grants access when the student is `active`, the course is publishe
 ```jsonc
 // GET /api/Courses/student/7/access/1
 { "studentId": 7, "courseId": 1, "courseName": "Mathematics - Secondary I",
+  "isEnrolled": true, "enrollmentId": 42,
   "hasAccess": true, "reason": "Active",
   "enrolledAt": "2026-09-01T10:00:00", "expiresAt": "2027-09-01T10:00:00",
   "validityDays": 365, "remainingDays": 300 }
@@ -203,18 +208,35 @@ An enrollment grants access when the student is `active`, the course is publishe
 
 **How check + purchase work together:** checking never redeems anything — it just predicts. Purchase re-validates everything (existence, active, course scope, not yet redeemed by you) and is the only operation that records usage, by inserting the enrollment with `CodeID` + `UsedCode = true` in the purchase transaction. There is no counter column on `PrepaidCodes`: "times used" is the count of enrollment rows carrying that `CodeID`. Codes stay active and reusable across students, but each student may redeem a given code once — after a successful purchase, checking it again returns `reason: "AlreadyRedeemed"` with message *"This prepaid code is already used by you."* Because checking holds no reservation, purchase remains the source of truth (e.g. insufficient wallet balance is only detected there).
 
+### Payments — fake gateway (Development only)
+
+No real payment provider is wired in yet. `FakePaymentGateway` (`IExternalPaymentGateway`) simulates charges deterministically so browse → pay → buy → enroll can be tested end to end; Production will bind Paymob/Kashier/Fawry behind the same interface.
+
+| Method & route | Access | Description |
+|---|---|---|
+| `POST /api/PaymentsDev/charge` | Student (self only), **Development environment only** (else `404`) | Body `{ amount, cardNumber? }`. On fake success the amount is credited to the wallet (atomic update + audit `FakePaymentCredited`); returns `{ provider: "Fake", providerRef, succeeded, status, failureReason, amount, walletBalanceAfter }`. Declines are `200` with `succeeded: false`. Omit the card for success. |
+| `GET /api/PaymentsDev/test-cards` | Authenticated, Development only | Lists the deterministic test cards: success `4242 4242 4242 4242`, declined `4000 0000 0000 0002` (`card_declined`), insufficient funds `4000 0000 0000 9995` (`insufficient_funds`), plus the fake webhook signature. |
+
+### Lookups & staff wallet credits
+
+| Method & route | Access | Description |
+|---|---|---|
+| `GET /api/Lookups/grades` / `academic-tracks` / `payment-methods` | Authenticated | Seeded lookup lists as flat `{ id, name }` pairs in id order — for catalogue filter dropdowns and the purchase `paymentMethodId` picker. |
+| `POST /api/Staff/students/{studentId}/wallet-credit` | Staff | Credit a student's wallet by id: `{ amount, reason? }` → receipt with balances before/after; atomic conditional update + audit `StaffWalletCredited`. |
+| `POST /api/Staff/students/by-code/{studentCode}/wallet-credit` | Staff | Same credit, locating the student by unique student code (`STU-26-000049`, case-insensitive). Unknown code → `404`. |
+
 ### Lessons & learning content
 
 | Method & route | Access | Description |
 |---|---|---|
-| `GET /api/Lessons/course/{courseId}` | Authenticated (visibility by enrollment) | **Preview** of a course's contents: lesson name/order/free-preview flag and each content's title, type name and video duration. No URLs, descriptions or limits. Staff and validly-enrolled students see all lessons; other students only free previews of published courses. |
+| `GET /api/Lessons/course/{courseId}` | Staff; enrolled student = all lessons, non-enrolled = free previews only | **Preview** of a course's contents: lesson name/order/free-preview flag and each content's title, type name and video duration. No URLs, descriptions or limits. Staff and students whose enrollment currently grants access see all lessons; a student who is not (validly) enrolled in a published course sees only its free-preview lessons (pre-purchase browse); a non-active student → `403`, unpublished course → `404`. |
 | `GET /api/Lessons/{lessonId}/contents` | Gated (see below) | The actual contents with URLs, in order — what the learner watches/downloads. |
 | `POST /api/Lessons/{lessonId}/view` | Student with access | Records one view (increments `LessonViews`), enforcing the lesson's `MaxViews` → `409` when reached. Returns the counter and remaining views. |
 | `POST /api/Lessons/course/{courseId}` | Staff | Add a lesson; order auto-assigned after the last lesson when omitted, duplicate order → `409`, prerequisite exam must belong to the same course → `400`. Returns a summary built from the saved entity (no re-query). |
 | `PATCH /api/Lessons/{lessonId}` | Staff | Partial update (`requiredExamId: 0` / `maxViews: 0` clear those fields). |
 | `DELETE /api/Lessons/{lessonId}` | Staff | Remove a lesson with its contents and views. Refused (`409`) while the lesson still has exams. |
 
-**Content access gate** (contents + view): staff always; a student with a currently valid enrollment **whose prerequisite exam (when the lesson sets one) is passed** (graded attempt scoring at least the exam's passing score); otherwise only free-preview lessons. Expired enrollments encountered during a check are lazily deactivated.
+**Content access gate** (course lesson listing, contents + view): enrollment is checked first — staff bypass it; a student with a currently valid enrollment proceeds (and then the lesson's **prerequisite exam, when set, must be passed** — graded attempt scoring at least the exam's passing score); a student without a valid enrollment may still list and open the **free-preview lessons of a published course** (contents included, views recorded like any lesson view), and is denied (`403`) for every other lesson. Expired enrollments encountered during a check are lazily deactivated.
 
 ```jsonc
 // GET /api/Lessons/2/contents  (student with valid access)

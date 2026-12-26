@@ -1,9 +1,10 @@
 namespace S3bthalkServiceLayer.DTOs.Courses
 {
     /// <summary>
-    /// Result of checking whether one student's enrollment in one course currently grants access.
-    /// A denied check is a successful response with <see cref="HasAccess"/> false and a <see cref="Reason"/>;
-    /// only unknown student/course ids are errors (404).
+    /// Result of the single enrollment check for one student in one course: whether a currently
+    /// valid enrollment exists (<see cref="IsEnrolled"/>) and whether that enrollment currently
+    /// grants access (<see cref="HasAccess"/> with a <see cref="Reason"/>). A denied check is a
+    /// successful response; only unknown student/course ids are errors (404).
     /// </summary>
     public class EnrollmentAccessCheckDTO
     {
@@ -15,6 +16,12 @@ namespace S3bthalkServiceLayer.DTOs.Courses
 
         /// <summary><c>Courses.Name</c>.</summary>
         public string CourseName { get; set; } = null!;
+
+        /// <summary>True when a currently valid enrollment exists (flagged active and unexpired), regardless of student/course status.</summary>
+        public bool IsEnrolled { get; set; }
+
+        /// <summary><c>Enrollments.Id</c> of the (newest) currently valid enrollment; null when <see cref="IsEnrolled"/> is false.</summary>
+        public int? EnrollmentId { get; set; }
 
         /// <summary>True only when every check passes (active student, published course, active and unexpired enrollment).</summary>
         public bool HasAccess { get; set; }

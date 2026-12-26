@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using S3bthalkDataAccess.Models;
 using S3bthalkServiceLayer.Common;
+using S3bthalkServiceLayer.DTOs.Audit;
 using S3bthalkServiceLayer.DTOs.Courses;
 using S3bthalkServiceLayer.Helpers;
 
@@ -15,9 +16,10 @@ namespace S3bthalkServiceLayer.Services
     /// Validity is computed through <see cref="EnrollmentValidity"/> and compared against
     /// <see cref="DateTime.Now"/> because the database stores naive local datetimes.
     /// </summary>
-    public class CourseService(S3bthalkDbContext context, ILogger<CourseService> logger) : ICourseService
+    public class CourseService(S3bthalkDbContext context, IAuditService auditService, ILogger<CourseService> logger) : ICourseService
     {
         private readonly S3bthalkDbContext _context = context ?? throw new ArgumentNullException(nameof(context));
+        private readonly IAuditService _auditService = auditService ?? throw new ArgumentNullException(nameof(auditService));
         private readonly ILogger<CourseService> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
 
         // Stored student status (database CHECK constraint). Compared ordinally to match the constraint exactly.
@@ -235,6 +237,13 @@ namespace S3bthalkServiceLayer.Services
 
                 result.HasAccess = result.Reason == "Active";
 
+                // IsEnrolled is the factual counterpart of the purchase guard: a currently valid
+                // (flagged-active, unexpired) enrollment exists, regardless of student/course
+                // status — so it is set even when HasAccess is denied for a reversible reason.
+                var validRow = rows.FirstOrDefault(r => r.IsCurrentlyValid);
+                result.IsEnrolled = validRow is not null;
+                result.EnrollmentId = validRow?.Id;
+
                 // The DTO dates describe the row that decided the outcome (valid row, else expired row, else newest).
                 var representative = result.Reason == "Active"
                     ? rows.First(r => r.IsCurrentlyValid)
@@ -265,6 +274,18 @@ namespace S3bthalkServiceLayer.Services
                             _logger.LogInformation(
                                 "Enrollments {EnrollmentIds} (student {StudentId}, course {CourseId}) deactivated after expiry",
                                 string.Join(",", expiredFlaggedIds), studentId, courseId);
+                            await _auditService.LogAsync(new AuditEventDTO
+                            {
+                                EventType = AuditEventTypes.EnrollmentDeactivated,
+                                Outcome = AuditOutcomes.Success,
+                                StatusCode = 200,
+                                Reason = "Expired",
+                                TargetType = "Enrollment",
+                                TargetId = representative.Id,
+                                HttpMethod = "GET",
+                                RequestPath = $"/api/Courses/student/{studentId}/access/{courseId}",
+                                Details = $"EnrollmentIds={string.Join(",", expiredFlaggedIds)};StudentId={studentId};CourseId={courseId}"
+                            }, cancellationToken);
                         }
                     }
                     catch (OperationCanceledException)
@@ -351,6 +372,19 @@ namespace S3bthalkServiceLayer.Services
                     return ServiceResult<CourseSummaryDTO>.Failure(409, "A course with the same name already exists for this grade.");
                 }
 
+                // Snapshot for the audit trail (old -> new details) before applying the patch.
+                var before = new
+                {
+                    course.Name,
+                    course.Description,
+                    course.ThumbnailUrl,
+                    course.Grade,
+                    course.AcademicTrack,
+                    course.Price,
+                    course.IsPublished,
+                    course.ValidityDays
+                };
+
                 course.Name = newName;
                 course.Description = string.IsNullOrWhiteSpace(dto.Description) ? course.Description : dto.Description.Trim();
                 course.ThumbnailUrl = string.IsNullOrWhiteSpace(dto.ThumbnailUrl) ? course.ThumbnailUrl : dto.ThumbnailUrl.Trim();
@@ -371,6 +405,20 @@ namespace S3bthalkServiceLayer.Services
                 {
                     return DbErrorHelper.Translate<CourseSummaryDTO>(ex, _logger, operation);
                 }
+
+                await _auditService.LogAsync(new AuditEventDTO
+                {
+                    EventType = AuditEventTypes.CourseUpdated,
+                    Outcome = AuditOutcomes.Success,
+                    StatusCode = 200,
+                    TargetType = "Course",
+                    TargetId = courseId,
+                    HttpMethod = "PATCH",
+                    RequestPath = $"/api/Courses/{courseId}",
+                    Details = $"StaffId={requestingStaffId};Name:{before.Name}->{course.Name};Grade:{before.Grade}->{course.Grade};" +
+                        $"AcademicTrack:{before.AcademicTrack}->{course.AcademicTrack};Price:{before.Price}->{course.Price};" +
+                        $"IsPublished:{before.IsPublished}->{course.IsPublished};ValidityDays:{before.ValidityDays}->{course.ValidityDays}"
+                }, cancellationToken);
 
                 var summary = await _context.Courses
                     .AsNoTracking()
@@ -455,6 +503,17 @@ namespace S3bthalkServiceLayer.Services
                 }
 
                 _logger.LogInformation("Course {CourseId} deactivated (soft delete)", courseId);
+                await _auditService.LogAsync(new AuditEventDTO
+                {
+                    EventType = AuditEventTypes.CourseDeactivated,
+                    Outcome = AuditOutcomes.Success,
+                    StatusCode = 200,
+                    TargetType = "Course",
+                    TargetId = courseId,
+                    HttpMethod = "DELETE",
+                    RequestPath = $"/api/Courses/{courseId}",
+                    Details = $"StaffId={requestingStaffId}"
+                }, cancellationToken);
                 return ServiceResult.Success();
             }
             catch (OperationCanceledException)
@@ -534,18 +593,20 @@ namespace S3bthalkServiceLayer.Services
         }
 
         /// <summary>
-        /// Browses the published-course catalogue (title, thumbnail, price, validity days where null
-        /// means valid forever). Available to staff and to any authenticated student.
+        /// Browses the published-course catalogue with optional filters (name contains, grade,
+        /// academic track, price range, release-date range over <c>CreatedAt</c>) and ordering
+        /// (name / price / newest / oldest). Available to staff and to any authenticated student.
         /// </summary>
         /// <param name="requestingStudentId">Student id from the caller's claims, if a student.</param>
         /// <param name="requestingStaffId">Staff id from the caller's claims, if staff.</param>
-        /// <param name="page">1-based page number.</param>
-        /// <param name="pageSize">Page size, clamped to 200.</param>
+        /// <param name="filter">Paging plus the optional catalogue filters; every filter is optional.</param>
         /// <param name="cancellationToken">Token used to cancel the database round-trip.</param>
         /// <returns>One page of published courses, or 400/403/500 failures.</returns>
+        /// <exception cref="ArgumentNullException"><paramref name="filter"/> is <c>null</c>.</exception>
         public async Task<ServiceResult<List<PublishedCourseDTO>>> GetPublishedCoursesAsync(
-            int? requestingStudentId, int? requestingStaffId, int page = 1, int pageSize = 50, CancellationToken cancellationToken = default)
+            int? requestingStudentId, int? requestingStaffId, PublishedCoursesFilterDTO filter, CancellationToken cancellationToken = default)
         {
+            ArgumentNullException.ThrowIfNull(filter);
             const string operation = "GetPublishedCourses";
 
             if (requestingStaffId is not > 0 && requestingStudentId is not > 0)
@@ -553,19 +614,78 @@ namespace S3bthalkServiceLayer.Services
                 FailureLogger.ReportRejection(_logger, operation, "caller is neither student nor staff");
                 return ServiceResult<List<PublishedCourseDTO>>.Failure(403, "Only students and staff can browse courses.");
             }
-            if (page < 1 || pageSize < 1)
+
+            // Validate the filter up front: every rule the query below relies on is checked once,
+            // here, so the EF query stays a straight-line composition of optional Where clauses.
+            var page = filter.Page;
+            var pageSize = Math.Min(filter.PageSize, MaxPageSize);
+            var sortBy = string.IsNullOrWhiteSpace(filter.SortBy) ? "name" : filter.SortBy.Trim().ToLowerInvariant();
+
+            if (page < 1 || filter.PageSize < 1)
             {
                 FailureLogger.ReportRejection(_logger, operation, "invalid paging");
                 return ServiceResult<List<PublishedCourseDTO>>.Failure(400, "Page and pageSize must be at least 1.");
             }
-            pageSize = Math.Min(pageSize, MaxPageSize);
+            if (sortBy is not ("name" or "price" or "newest" or "oldest"))
+            {
+                FailureLogger.ReportRejection(_logger, operation, "invalid sortBy");
+                return ServiceResult<List<PublishedCourseDTO>>.Failure(400, "SortBy must be one of: name, price, newest, oldest.");
+            }
+            if ((filter.GradeId.HasValue && filter.GradeId.Value <= 0)
+                || (filter.AcademicTrackId.HasValue && filter.AcademicTrackId.Value <= 0)
+                || (filter.MinPrice.HasValue && filter.MinPrice.Value < 0)
+                || (filter.MaxPrice.HasValue && filter.MaxPrice.Value < 0))
+            {
+                FailureLogger.ReportRejection(_logger, operation, "invalid filter value");
+                return ServiceResult<List<PublishedCourseDTO>>.Failure(400, "Filter values must be positive ids / non-negative prices.");
+            }
+            if (filter.MinPrice.HasValue && filter.MaxPrice.HasValue && filter.MinPrice.Value > filter.MaxPrice.Value)
+            {
+                FailureLogger.ReportRejection(_logger, operation, "minPrice greater than maxPrice");
+                return ServiceResult<List<PublishedCourseDTO>>.Failure(400, "MinPrice must not be greater than MaxPrice.");
+            }
+            if (filter.ReleasedFrom.HasValue && filter.ReleasedTo.HasValue && filter.ReleasedFrom.Value > filter.ReleasedTo.Value)
+            {
+                FailureLogger.ReportRejection(_logger, operation, "releasedFrom after releasedTo");
+                return ServiceResult<List<PublishedCourseDTO>>.Failure(400, "ReleasedFrom must not be after ReleasedTo.");
+            }
 
             try
             {
-                var courses = await _context.Courses
+                // One projected query: start from the published catalogue, narrow by whichever
+                // filters were supplied, order, page, then project only the card fields.
+                var query = _context.Courses
                     .AsNoTracking()
-                    .Where(c => c.IsPublished)
-                    .OrderBy(c => c.Name)
+                    .Where(c => c.IsPublished);
+
+                if (!string.IsNullOrWhiteSpace(filter.Name))
+                {
+                    var name = filter.Name.Trim();
+                    query = query.Where(c => c.Name.Contains(name));
+                }
+                if (filter.GradeId.HasValue)
+                    query = query.Where(c => c.Grade == filter.GradeId.Value);
+                if (filter.AcademicTrackId.HasValue)
+                    query = query.Where(c => c.AcademicTrack == filter.AcademicTrackId.Value);
+                if (filter.MinPrice.HasValue)
+                    query = query.Where(c => c.Price >= filter.MinPrice.Value);
+                if (filter.MaxPrice.HasValue)
+                    query = query.Where(c => c.Price <= filter.MaxPrice.Value);
+                if (filter.ReleasedFrom.HasValue)
+                    query = query.Where(c => c.CreatedAt >= filter.ReleasedFrom.Value);
+                if (filter.ReleasedTo.HasValue)
+                    query = query.Where(c => c.CreatedAt <= filter.ReleasedTo.Value);
+
+                // Every ordering ends with Id so paging stays stable between requests.
+                var ordered = sortBy switch
+                {
+                    "price" => query.OrderBy(c => c.Price).ThenBy(c => c.Name),
+                    "newest" => query.OrderByDescending(c => c.CreatedAt),
+                    "oldest" => query.OrderBy(c => c.CreatedAt),
+                    _ => query.OrderBy(c => c.Name)
+                };
+
+                var courses = await ordered
                     .ThenBy(c => c.Id)
                     .Skip((page - 1) * pageSize)
                     .Take(pageSize)
@@ -575,7 +695,12 @@ namespace S3bthalkServiceLayer.Services
                         Name = c.Name,
                         ThumbnailUrl = c.ThumbnailUrl,
                         Price = c.Price,
-                        ValidityDays = c.ValidityDays
+                        ValidityDays = c.ValidityDays,
+                        GradeId = c.Grade,
+                        GradeName = c.GradeNavigation.GradeName,
+                        AcademicTrackId = c.AcademicTrack,
+                        AcademicTrackName = c.AcademicTrackNavigation.TrackName,
+                        CreatedAt = c.CreatedAt
                     })
                     .ToListAsync(cancellationToken);
 
@@ -589,6 +714,100 @@ namespace S3bthalkServiceLayer.Services
             {
                 FailureLogger.ReportFailure(_logger, operation, ex);
                 return ServiceResult<List<PublishedCourseDTO>>.Failure(500, "Internal server error");
+            }
+        }
+
+        /// <summary>
+        /// The course details page for one course: full course information, lesson counts (total
+        /// and free-preview), and — for student callers — their own enrollment state so the UI can
+        /// show Buy vs Open. Staff may view unpublished courses; students may not (404, so drafts
+        /// stay invisible in the catalogue).
+        /// </summary>
+        /// <param name="courseId"><c>Courses.id</c> (must be positive).</param>
+        /// <param name="requestingStudentId">Student id from the caller's claims, if a student.</param>
+        /// <param name="requestingStaffId">Staff id from the caller's claims, if staff.</param>
+        /// <param name="cancellationToken">Token used to cancel the database round-trips.</param>
+        /// <returns>The course details, or 403/404/500 failures.</returns>
+        /// <exception cref="ArgumentOutOfRangeException"><paramref name="courseId"/> is not positive.</exception>
+        public async Task<ServiceResult<CourseDetailsDTO>> GetCourseDetailsAsync(
+            int courseId, int? requestingStudentId, int? requestingStaffId, CancellationToken cancellationToken = default)
+        {
+            if (courseId <= 0)
+                throw new ArgumentOutOfRangeException(nameof(courseId), courseId, "Course id must be positive.");
+            const string operation = "GetCourseDetails";
+
+            if (requestingStaffId is not > 0 && requestingStudentId is not > 0)
+            {
+                FailureLogger.ReportRejection(_logger, operation, "caller is neither student nor staff");
+                return ServiceResult<CourseDetailsDTO>.Failure(403, "Only students and staff can view course details.");
+            }
+
+            try
+            {
+                // One projected round-trip for the course itself, counts included.
+                var details = await _context.Courses
+                    .AsNoTracking()
+                    .Where(c => c.Id == courseId)
+                    .Select(c => new CourseDetailsDTO
+                    {
+                        CourseId = c.Id,
+                        Name = c.Name,
+                        Description = c.Description,
+                        ThumbnailUrl = c.ThumbnailUrl,
+                        GradeId = c.Grade,
+                        GradeName = c.GradeNavigation.GradeName,
+                        AcademicTrackId = c.AcademicTrack,
+                        AcademicTrackName = c.AcademicTrackNavigation.TrackName,
+                        Price = c.Price,
+                        ValidityDays = c.ValidityDays,
+                        CreatedAt = c.CreatedAt,
+                        IsPublished = c.IsPublished,
+                        LessonsCount = c.Lessons.Count,
+                        FreePreviewLessonsCount = c.Lessons.Count(l => l.IsFreePreview),
+                        IsEnrolled = false,
+                        HasAccess = false
+                    })
+                    .FirstOrDefaultAsync(cancellationToken);
+
+                if (details is null)
+                {
+                    FailureLogger.ReportRejection(_logger, operation, "course not found");
+                    return ServiceResult<CourseDetailsDTO>.Failure(404, "Course not found.");
+                }
+
+                // Students only ever see published courses here — the same visibility rule as the
+                // catalogue. Staff (who maintain drafts) pass through.
+                if (requestingStaffId is not > 0 && !details.IsPublished)
+                {
+                    FailureLogger.ReportRejection(_logger, operation, "course is not published");
+                    return ServiceResult<CourseDetailsDTO>.Failure(404, "Course not found.");
+                }
+
+                // For student callers, fold in their enrollment state by reusing the access check
+                // (validity computation and lazy expiry live there, in one place). A failed check
+                // (e.g. a stale token whose student no longer exists) leaves the flags false
+                // rather than failing the whole details page.
+                if (requestingStudentId is > 0)
+                {
+                    var access = await CheckEnrollmentAccessAsync(
+                        requestingStudentId.Value, courseId, requestingStudentId, null, cancellationToken);
+                    if (access.IsSuccess)
+                    {
+                        details.IsEnrolled = access.Data!.IsEnrolled;
+                        details.HasAccess = access.Data.HasAccess;
+                    }
+                }
+
+                return ServiceResult<CourseDetailsDTO>.Success(details);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                FailureLogger.ReportFailure(_logger, operation, ex);
+                return ServiceResult<CourseDetailsDTO>.Failure(500, "Internal server error");
             }
         }
 
@@ -625,7 +844,7 @@ namespace S3bthalkServiceLayer.Services
                 var student = await _context.Students
                     .AsNoTracking()
                     .Where(s => s.Id == requestingStudentId.Value)
-                    .Select(s => new { s.Id, s.Status, s.WalletBalance })
+                    .Select(s => new { s.Id, s.PersonId, s.Status, s.WalletBalance })
                     .FirstOrDefaultAsync(cancellationToken);
                 if (student is null)
                 {
@@ -789,6 +1008,22 @@ namespace S3bthalkServiceLayer.Services
                     "Student {StudentId} purchased course {CourseId}: enrollment {EnrollmentId}, paid {PaidAmount} via {PaymentMethod}, prepaidCode {PrepaidCodeId}",
                     student.Id, courseId, enrollment.Id, paidAmount, dto.PaymentMethodId, prepaidCodeId);
 
+                // Successful purchases are audited here; failed attempts (400/409) are audited by
+                // AuditMiddleware. The prepaid code number itself is never logged.
+                await _auditService.LogAsync(new AuditEventDTO
+                {
+                    EventType = AuditEventTypes.CoursePurchased,
+                    Outcome = AuditOutcomes.Success,
+                    StatusCode = 200,
+                    ActorPersonId = student.PersonId,
+                    TargetType = "Course",
+                    TargetId = courseId,
+                    HttpMethod = "POST",
+                    RequestPath = $"/api/Courses/{courseId}/purchase",
+                    Details = $"StudentId={student.Id};EnrollmentId={enrollment.Id};PaidAmount={paidAmount};" +
+                        $"PaymentMethodId={dto.PaymentMethodId};UsedPrepaidCode={prepaidCodeId.HasValue}"
+                }, cancellationToken);
+
                 return ServiceResult<CoursePurchaseResultDTO>.Success(new CoursePurchaseResultDTO
                 {
                     EnrollmentId = enrollment.Id,
@@ -813,90 +1048,6 @@ namespace S3bthalkServiceLayer.Services
             {
                 FailureLogger.ReportFailure(_logger, operation, ex);
                 return ServiceResult<CoursePurchaseResultDTO>.Failure(500, "Internal server error");
-            }
-        }
-
-        /// <summary>
-        /// Checks whether a student is currently enrolled in a course: any enrollment row for the pair that
-        /// is flagged active and still within its validity window (computed from the course's ValidityDays).
-        /// The caller must be the student or staff. Expired/inactive history rows do not count.
-        /// </summary>
-        /// <param name="studentId"><c>Students.id</c> (must be positive).</param>
-        /// <param name="courseId"><c>Courses.id</c> (must be positive).</param>
-        /// <param name="requestingStudentId">Student id from the caller's claims, if a student.</param>
-        /// <param name="requestingStaffId">Staff id from the caller's claims, if staff.</param>
-        /// <param name="cancellationToken">Token used to cancel the database round-trips.</param>
-        /// <returns>The check result (IsEnrolled false when no valid enrollment exists), or 404/403/500 failures.</returns>
-        /// <exception cref="ArgumentOutOfRangeException">An id is not positive.</exception>
-        public async Task<ServiceResult<EnrollmentCheckResultDTO>> CheckEnrollmentAsync(
-            int studentId, int courseId, int? requestingStudentId, int? requestingStaffId, CancellationToken cancellationToken = default)
-        {
-            if (studentId <= 0)
-                throw new ArgumentOutOfRangeException(nameof(studentId), studentId, "Student id must be positive.");
-            if (courseId <= 0)
-                throw new ArgumentOutOfRangeException(nameof(courseId), courseId, "Course id must be positive.");
-            const string operation = "CheckEnrollment";
-
-            if (!IsOwnerOrStaff(studentId, requestingStudentId, requestingStaffId))
-            {
-                FailureLogger.ReportRejection(_logger, operation, "caller is neither the student nor staff");
-                return ServiceResult<EnrollmentCheckResultDTO>.Failure(403, "You can only check your own enrollments, unless you are staff.");
-            }
-
-            try
-            {
-                var studentExists = await _context.Students
-                    .AsNoTracking()
-                    .AnyAsync(s => s.Id == studentId, cancellationToken);
-                if (!studentExists)
-                {
-                    FailureLogger.ReportRejection(_logger, operation, "student not found");
-                    return ServiceResult<EnrollmentCheckResultDTO>.Failure(404, "Student not found.");
-                }
-
-                var course = await _context.Courses
-                    .AsNoTracking()
-                    .Where(c => c.Id == courseId)
-                    .Select(c => new { c.Id, c.ValidityDays })
-                    .FirstOrDefaultAsync(cancellationToken);
-                if (course is null)
-                {
-                    FailureLogger.ReportRejection(_logger, operation, "course not found");
-                    return ServiceResult<EnrollmentCheckResultDTO>.Failure(404, "Course not found.");
-                }
-
-                var now = DateTime.Now;
-                var validEnrollment = await _context.Enrollments
-                    .AsNoTracking()
-                    .Where(e => e.StudentId == studentId && e.CourseId == courseId && e.IsActive
-                        && (e.ExpiresAt == null || e.ExpiresAt >= now)
-                        && (course.ValidityDays == null || e.EnrolledAt.AddDays(course.ValidityDays.Value) >= now))
-                    .OrderByDescending(e => e.EnrolledAt)
-                    .ThenByDescending(e => e.Id)
-                    .Select(e => new { e.Id, e.EnrolledAt, e.ExpiresAt })
-                    .FirstOrDefaultAsync(cancellationToken);
-
-                return ServiceResult<EnrollmentCheckResultDTO>.Success(new EnrollmentCheckResultDTO
-                {
-                    StudentId = studentId,
-                    CourseId = courseId,
-                    IsEnrolled = validEnrollment is not null,
-                    EnrollmentId = validEnrollment?.Id,
-                    EnrolledAt = validEnrollment?.EnrolledAt,
-                    ExpiresAt = validEnrollment is null
-                        ? null
-                        : EnrollmentValidity.ComputeExpiresAt(validEnrollment.EnrolledAt, course.ValidityDays, validEnrollment.ExpiresAt),
-                    ValidityDays = course.ValidityDays
-                });
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                FailureLogger.ReportFailure(_logger, operation, ex);
-                return ServiceResult<EnrollmentCheckResultDTO>.Failure(500, "Internal server error");
             }
         }
 

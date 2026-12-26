@@ -17,7 +17,7 @@ namespace S3bthalkServiceLayer.DTOs.Lessons
         /// <summary><c>Lessons.OrderIndex</c> within the course.</summary>
         public int OrderIndex { get; set; }
 
-        /// <summary><c>Lessons.IsFreePreview</c>; free-preview lessons are visible without a valid enrollment.</summary>
+        /// <summary><c>Lessons.IsFreePreview</c>; free-preview lessons are visible (list and contents) even without a valid enrollment.</summary>
         public bool IsFreePreview { get; set; }
 
         /// <summary>The lesson's contents in order, as preview metadata.</summary>

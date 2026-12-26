@@ -6,9 +6,11 @@ namespace S3bthalkServiceLayer.Services
     /// <summary>
     /// Course lessons and their learning contents. The course listing is a slim preview (lesson names,
     /// content titles/types/video durations — no URLs). Actual content URLs are served only by the gated
-    /// lesson-content endpoint: staff always; students with a currently valid enrollment (through the
-    /// course access check, including prerequisite-exam and lazy-expiry rules); other authenticated
-    /// students only for free-preview lessons. Writes are staff-only.
+    /// lesson-content endpoint. Students are checked first through the course access check (including
+    /// prerequisite-exam and lazy-expiry rules): a currently valid enrollment grants full access, while
+    /// a student without one may still browse the free-preview lessons of a published course (list and
+    /// contents) before purchase — every other lesson stays locked. Staff bypass the enrollment gate.
+    /// Writes are staff-only.
     /// </summary>
     public interface ILessonService
     {
@@ -20,14 +22,15 @@ namespace S3bthalkServiceLayer.Services
         /// <param name="requestingStudentId">Student id from the caller's claims, if the caller is a student.</param>
         /// <param name="requestingStaffId">Staff id from the caller's claims, if the caller is staff.</param>
         /// <param name="cancellationToken">Token used to cancel the database round-trips.</param>
-        /// <returns>The visible lesson previews; 404 unknown course, 403 non-active student.</returns>
+        /// <returns>The visible lesson previews (all for staff/validly enrolled, free previews only otherwise); 404 unknown or unpublished course, 403 non-active student.</returns>
         Task<ServiceResult<List<LessonPreviewDTO>>> GetLessonsByCourseAsync(
             int courseId, int? requestingStudentId, int? requestingStaffId, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Returns the actual contents (URLs) of one lesson for learning, ordered by content order.
-        /// Access: staff always; a student with a valid enrollment whose prerequisite exam (when the
-        /// lesson has one) is passed; otherwise only free-preview lessons.
+        /// Access: staff always; a student with a valid enrollment granting access to the course whose
+        /// prerequisite exam (when the lesson has one) is passed; or any student when the lesson is a
+        /// free preview — otherwise denied.
         /// </summary>
         /// <param name="lessonId"><c>Lessons.id</c> (must be positive).</param>
         /// <param name="requestingStudentId">Student id from the caller's claims, if the caller is a student.</param>
